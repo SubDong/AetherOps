@@ -117,6 +117,13 @@
             <span v-if="msg.autoRouted" class="ai-msg-model-auto">{{ t('ai.autoBadge') }}</span>
           </div>
 
+          <!-- 上下文占用：这一轮到底带了多少历史、窗口有多大（压过就标出来） -->
+          <div v-if="msg.contextUsage" class="ai-msg-context" :title="contextUsageTitle(msg.contextUsage)">
+            <i class="bi bi-layers"></i>
+            <span>{{ formatTokens(msg.contextUsage.used) }} / {{ formatTokens(msg.contextUsage.window) }}</span>
+            <span v-if="msg.contextUsage.compacted" class="ai-msg-context-flag">{{ t('ai.contextCompacted') }}</span>
+          </div>
+
           <!-- Agent 步骤（在文本上方，先执行后结论） -->
           <div v-if="msg.agentSteps && msg.agentSteps.length > 0" class="agent-steps">
             <template v-for="(step, stepIdx) in msg.agentSteps" :key="stepIdx">
@@ -598,6 +605,18 @@ interface AgentStep {
   approval?: ApprovalState;
 }
 
+/** 本轮进 prompt 的上下文体量（与服务端 context_usage 事件字段对应） */
+interface ContextUsage {
+  used: number;
+  window: number;
+  /** manual=手填，catalog=定价目录推断，assumed=保守默认 */
+  source: 'manual' | 'catalog' | 'assumed';
+  modelLabel?: string;
+  /** 是否把更早的历史压成了摘要 */
+  compacted?: boolean;
+  collapsed?: number;
+}
+
 interface ChatMessage {
   role: 'user' | 'assistant';
   content: string;
@@ -615,6 +634,8 @@ interface ChatMessage {
   isError?: boolean;
   /** 本轮实际使用的模型名（Auto 下每轮可能不同） */
   modelLabel?: string;
+  /** 本轮进 prompt 的上下文体量（context_usage 事件，落库后会随历史恢复） */
+  contextUsage?: ContextUsage;
   /** 本轮是否由 Auto 自动选型 */
   autoRouted?: boolean;
   /** 本轮被用户中止：内容不完整，界面要标「已停止」 */
@@ -918,6 +939,13 @@ function handleAgentEvent(event: any) {
     approval.error = event.error;
     approval.token = undefined;
     scrollToBottom();
+    return;
+  }
+
+  // 上下文占用：不进步骤流，挂在消息头部的元信息里（和模型名同排，运行中也能看到）
+  if (event.type === 'context_usage' && event.context) {
+    const usageMsg = messages.value[ensureAssistantMessage()];
+    usageMsg.contextUsage = event.context as ContextUsage;
     return;
   }
 
@@ -1521,6 +1549,7 @@ function saveDisplayHistory() {
     isStopped: m.isStopped,
     durationMs: m.durationMs,
     tokens: m.tokens,
+    contextUsage: m.contextUsage,
     agentSteps: m.agentSteps?.filter(s => s.type === 'tool_call').map(s => ({
       type: 'tool_call' as const,
       tool: s.tool,
@@ -1564,6 +1593,7 @@ async function loadDisplayHistory(chatId: string) {
         durationMs: m.durationMs,
         tokens: m.tokens,
         modelLabel: m.modelLabel,
+        contextUsage: m.contextUsage,
         autoRouted: m.autoRouted,
         agentSteps: m.agentSteps?.map((s: any) => ({ ...s, collapsed: true })),
         isRunning: false,
@@ -2035,6 +2065,25 @@ function formatTokens(tokens: number): string {
   if (tokens < 1000) return String(tokens);
   if (tokens < 1000000) return `${(tokens / 1000).toFixed(1)}K`;
   return `${(tokens / 1000000).toFixed(1)}M`;
+}
+
+/**
+ * 占用提示：一个「12.3K / 200K」说不清数值怎么来的，
+ * 悬停这里能看到占比与窗口来源（手填 / 目录推断 / 保守默认）。
+ */
+function contextUsageTitle(usage: ContextUsage): string {
+  const pct = usage.window ? Math.round((usage.used / usage.window) * 100) : 0;
+  const source = usage.source === 'manual'
+    ? t('ai.contextSourceManual')
+    : usage.source === 'catalog'
+      ? t('ai.contextSourceCatalog')
+      : t('ai.contextSourceAssumed');
+  return t('ai.contextUsageTitle', {
+    used: formatTokens(usage.used),
+    window: formatTokens(usage.window),
+    pct,
+    source,
+  });
 }
 
 /** 当前会话 token 累计（全部消息 tokens 之和，含加载的历史） */
@@ -3222,6 +3271,21 @@ defineExpose({ handleAgentEvent, scrollToBottom, handleMonitorEvent });
   border-radius: 999px;
   background: rgb(var(--accent-rgb) / 15%);
   color: var(--accent);
+}
+.ai-msg-context {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 10px;
+  color: var(--text-secondary);
+  margin-bottom: 6px;
+  cursor: help;
+}
+.ai-msg-context-flag {
+  padding: 0 5px;
+  border-radius: 999px;
+  background: rgb(var(--warning-rgb, 234 179 8) / 15%);
+  color: var(--warning, #ca8a04);
 }
 
 /* 历史对话面板 */

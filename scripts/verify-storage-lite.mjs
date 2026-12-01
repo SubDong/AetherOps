@@ -87,14 +87,17 @@ try {
   const ready = await ensureDatabaseReady();
   check('探活走 SQLite（probe.engine = sqlite）', ready.probe.engine === 'sqlite', ready.probe.engine);
   check('库文件真的建出来了', fs.existsSync(DB_FILE), DB_FILE);
-  check('首次建库只应用 0013（0001–0012 已被合并基线覆盖）',
-    JSON.stringify(ready.migrate.applied) === '["0013"]', JSON.stringify(ready.migrate.applied));
+  // 基线覆盖 0001–0012，之后每加一条迁移，首次建库就多应用一条
+  const firstApplied = ready.migrate.applied;
+  check('首次建库只应用基线之后的增量迁移（0001–0012 已被合并基线覆盖）',
+    firstApplied.length >= 1 && firstApplied.every((v) => v > '0012'), JSON.stringify(firstApplied));
 
   const applied = await getAppliedVersions();
   const versions = applied.map((r) => r.version);
   check('schema_version 里有基线行（漂移防护）', versions.includes('0000-baseline'), versions.join(','));
-  check('0001–0013 全部登记为已应用',
-    Array.from({ length: 13 }, (_, i) => String(i + 1).padStart(4, '0')).every((v) => versions.includes(v)),
+  check('0001–0012 与后续增量全部登记为已应用',
+    Array.from({ length: 12 }, (_, i) => String(i + 1).padStart(4, '0')).every((v) => versions.includes(v))
+    && firstApplied.every((v) => versions.includes(v)),
     versions.join(','));
   const baseline = applied.find((r) => r.version === '0000-baseline');
   check('基线行带 checksum 与可读的 applied_at',

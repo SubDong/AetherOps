@@ -260,6 +260,7 @@ lite 模式下的三个 `aetherops.db*` 文件是**一体**的：备份/搬迁�
 | `0011-collaboration` | `alerts.assignee_id` / `alerts.incident_id` 两列，另加 `idx_alerts_assignee` / `idx_alerts_incident`；新增 `incidents`（每个归属 / 连接的事件一行，`open` / `resolved`，`alert_count` 以 alerts 表为准刷新）与 `alert_oncall`（账号 + 一天中的分钟班次，主键 `(owner_id, user_id, start_minute)`） |
 | `0012-watch-tokens` | 新增 `auth_watch_tokens`：大屏只读令牌一行一枚（`owner_id`、`label`、`token_hash`、`created_at`、`expires_at`、`revoked_at`、`last_used_at`）。单独一张表而不是塞 Redis，是因为它要能被列出、被单独吊销，并且**不能**挤占「一账号一登录会话」的名额 |
 | `0013-auth-sessions` | 新增 `auth_sessions`：lite 模式下的登录令牌（`token_hash` 主键、`user_id` 唯一索引、`payload`、`issued_at`、`expires_at`）。MySQL 侧也建这张表，两种后端共用一条迁移链；企业级的令牌仍写 Redis |
+| `0014-ai-context-window` | `ai_config.context_window`（token）。`NULL` = 自动：取定价目录里该模型的 `context_length`，查不到用 32,768。手填值优先，且不会被之后的目录刷新改回去 —— 与 `cost_tier_source` 已遵循的规则一致 |
 
 如果你打算加迁移，这些表结构约束值得先知道：
 
@@ -300,7 +301,7 @@ node scripts/migrate.mjs --force     # 忽略 checksum 不一致 / 已应用的�
 |------|----------|----------|
 | SSH 连接（主机、用户、认证方式、启动脚本） | `connections`（企业级 MySQL / lite SQLite，按归属隔离） | 密码 / 私钥 / passphrase 为 `enc:v1:` AES-256-GCM |
 | 终端会话元数据 | `sessions` | 否 |
-| AI 服务商配置（Base URL、模型、温度、档位、价格） | `ai_config` | API Key 为 `enc:v1:` |
+| AI 服务商配置（Base URL、模型、温度、档位、价格、上下文窗口） | `ai_config` | API Key 为 `enc:v1:` |
 | 对话与消息 | `ai_chats`、`ai_history`、`ai_messages` | 否 |
 | Token 用量与成本 | `ai_usage` | 否 |
 | 预算上限 | `ai_budget` | 否 |

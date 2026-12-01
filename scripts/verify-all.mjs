@@ -29,6 +29,8 @@ const SUITES = [
   { id: 'p1-tools', file: 'verify-p1-tools.mjs', db: false, note: 'P1 第二片：三个工具' },
   { id: 'p2-approval', file: 'verify-p2-approval.mjs', db: false, note: 'P2：审批分级' },
   { id: 'p3-skills', file: 'verify-p3-skills.mjs', db: false, note: 'P3：技能渐进加载' },
+  // 目录部分要联网，拉不到自动 SKIP；断言全是内存里的纯函数与引擎契约
+  { id: 'p8-context', file: 'verify-p8-context.mjs', db: false, note: 'P8：上下文预算与历史装箱' },
   // lite 存储自建临时 SQLite 库，不碰 MySQL；但仍需先 build-server（require 编译产物）
   { id: 'storage-lite', file: 'verify-storage-lite.mjs', db: false, note: 'lite 存储：SQLite 建库 + 仓储 + 令牌' },
   { id: 'search-audit', file: 'verify-search-audit.mjs', db: true, note: 'P1 第一片：search_audit' },

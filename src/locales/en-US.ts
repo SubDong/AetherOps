@@ -202,6 +202,9 @@ export default {
     modelHint: 'Enter model name',
     maxTokens: 'Max Tokens',
     temperature: 'Temperature',
+    contextWindow: 'Context window',
+    contextWindowAuto: 'Empty = auto',
+    contextWindowHint: 'The budget is sized from the model window: a bigger window keeps more history verbatim, earlier turns collapse into a summary. Empty means infer from the price catalog, 32k if unknown.',
     testConnection: 'Test Connection',
     testing: 'Testing...',
     testSuccess: 'AI connection test successful',
@@ -288,6 +291,12 @@ export default {
     copyCode: 'Copy code',
     retry: 'Retry',
     sessionTokens: 'Total tokens this session',
+    // ===== Context management =====
+    contextCompacted: 'earlier turns compacted',
+    contextUsageTitle: 'This turn carries {used} of {window} (~{pct}%), window from {source}',
+    contextSourceManual: 'manual entry',
+    contextSourceCatalog: 'the price catalog',
+    contextSourceAssumed: 'the conservative default',
     // ===== Stop and queue =====
     stopping: 'Stopping...',
     stopped: 'Stopped (answer incomplete)',

@@ -144,6 +144,52 @@ feature down.
 If you want per-day *notifications* rather than a hard cap, that is not implemented; watch the cost
 panel or query `ai_usage`.
 
+## Context window and history packing
+
+Every provider profile carries a **context window** — the limit of the model behind it, 200k for a
+large model, 32k for a small one. It decides how much of the conversation travels with each turn.
+Empty means *auto*: the window is read from the pricing catalog's `context_length` for that model,
+and the conservative fallback is 32,768 when the catalog has nothing to say. A number typed in the
+field wins over the catalog and is never overwritten by a later refresh — the same rule as a
+hand-set cost tier.
+
+The window becomes a budget when the engine is built. That budget is fixed for the engine's
+lifetime, so a changed window rebuilds the engine on the next turn, while a running turn keeps the
+budget it started with:
+
+| Derived value | Rule |
+|---------------|------|
+| `maxContextTokens` | window − output reserve (`maxTokens`, clamped to 2 048 … 40 % of the window) |
+| `maxToolOutput` | 12 % of the history budget, clamped to 4 000 … 32 000 characters |
+| `maxMessages` | history budget / 2 000, clamped to 50 … 400 messages |
+
+History is then **packed** rather than replayed:
+
+- the most recent turns travel verbatim, so `tool_calls` and their `tool` results stay paired — an
+  over-long tool result is truncated head+tail with the omitted character count written inline;
+- older turns collapse into one structured summary (per message: who said what, which tool was
+  called, how the output started), capped at 25 % of the budget;
+- packing works in whole user turns. A turn that alone exceeds the budget is still kept, but its tool
+  results are squeezed to a quarter of the budget — trimming beats sending a request that will fail
+  against the model's real limit.
+
+Left alone, `agent-core` compresses the whole cross-turn history to 800 characters (150 per tool
+result). A `before_prompt_build` hook on the first iteration replaces that placeholder with the
+packed history. Stored history is capped at 400 messages; the packing, not the row count, decides how
+much actually rides along.
+
+The token figures are deliberately conservative (CJK 1 token/char, everything else 4 chars/token);
+`agent-core` still counts exactly for its own compaction. In the chat each answer shows
+`used / window`, marked *earlier turns compacted* when the summary path was taken, and the tooltip
+names where the window came from — manual entry, the price catalog, or the conservative default.
+
+**Boundary:** a window set larger than the real limit is not caught here — the provider answers
+`context_length_exceeded`; an empty field with no catalog entry under-uses a large model (32k of a
+200k window), which is worth filling in by hand; the summary is text, not a re-query, so a fact that
+never made it into it is gone; nothing is offloaded to disk, an over-long single result is trimmed,
+so raise the window / `maxTokens` instead of expecting the full output to survive. Asserted in
+`scripts/verify-p8-context.mjs`.
+
 ## Cost insights and the "saved" number
 
 The insights endpoint (`getCostInsights`) returns:

@@ -202,6 +202,9 @@ export default {
     modelHint: '填写模型名称',
     maxTokens: '最大 Token 数',
     temperature: 'Temperature',
+    contextWindow: '上下文窗口',
+    contextWindowAuto: '留空 = 自动',
+    contextWindowHint: '按模型窗口算预算：窗口越大，能原样带上的历史越多，更早的部分会压成摘要。留空则按定价目录推断，查不到用 32k。',
     testConnection: '测试连接',
     testing: '测试中...',
     testSuccess: 'AI 连接测试成功',
@@ -288,6 +291,12 @@ export default {
     copyCode: '复制代码',
     retry: '重试',
     sessionTokens: '本次会话累计 Token 消耗',
+    // ===== 上下文管理 =====
+    contextCompacted: '已压缩较早历史',
+    contextUsageTitle: '本轮带上 {used} / 窗口 {window}（约 {pct}%），窗口来源：{source}',
+    contextSourceManual: '手填',
+    contextSourceCatalog: '定价目录推断',
+    contextSourceAssumed: '保守默认值',
     // ===== 停止与排队 =====
     stopping: '停止中...',
     stopped: '已停止（回答不完整）',

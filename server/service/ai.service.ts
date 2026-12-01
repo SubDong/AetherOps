@@ -33,6 +33,12 @@ import type { AutoRouteDecision, AutoRouteInput, ModelHealthStat } from './ai-au
 import { analyzeProfiles, estimateCostUsd } from './ai-cost-analyzer';
 import type { CostAnalysisResult, CostTierInput } from './ai-cost-analyzer';
 import { prefetchCatalog, lookupPrice } from './ai-pricing';
+import {
+  MAX_CONTEXT_WINDOW, packHistory, planContext, resolveContextWindow, textOf,
+} from './ai-context';
+import type {
+  ChatMessageLike, ContextPlan, PackedHistory, WindowSource,
+} from './ai-context';
 import type { HostMetricsService } from './host-metrics.service';
 import {
   insertUsageRow, sumUsage, groupUsageByModel, groupUsageByChat,
@@ -75,6 +81,13 @@ export interface AIProfile extends AIConfig {
   /** 美元 / 1M token；null=定价目录里没查到，不做金额估算 */
   priceIn?: number | null;
   priceOut?: number | null;
+  /**
+   * 上下文窗口（token）；null / 不传 = 自动。
+   *
+   * 自动的判定顺序：定价目录的 context_length → 保守默认值。手填优先且不再被覆盖，
+   * 与 costTierSource 的 manual/auto 语义一致。
+   */
+  contextWindow?: number | null;
   sortOrder: number;
 }
 
@@ -151,7 +164,9 @@ export type AgentEventType =
   // 用户主动中止：和 done 一样是「本轮结束」，但内容不完整，前端要单独标出来
   | 'stopped'
   // 中风险命令停下来等人：前端据此渲染确认卡片（不是错误，也不是结束）
-  | 'confirm_required';
+  | 'confirm_required'
+  // 本轮进 prompt 的上下文体量：前端头部显示「已占用 / 模型窗口」
+  | 'context_usage';
 
 /**
  * 命令将在哪里执行。
@@ -245,6 +260,22 @@ export interface AgentEvent {
   code?: string;
   /** 确认请求（confirm_required 事件携带） */
   approval?: ApprovalRequest;
+  /** 本轮进 prompt 的上下文体量（context_usage 事件携带） */
+  context?: {
+    /** 装箱后随本轮 prompt 发出去的 token 估算 */
+    used: number;
+    /** 这套配置的模型窗口 */
+    window: number;
+    /** 窗口从哪来：手填 / 定价目录 / 保守默认 */
+    source: WindowSource;
+    modelLabel?: string;
+    /** 是否发生了压缩（更早的历史被压进摘要） */
+    compacted?: boolean;
+    /** 被压进摘要的消息条数 */
+    collapsed?: number;
+    /** 历史条数上限 */
+    maxMessages?: number;
+  };
 }
 
 export type AgentEventCallback = (event: AgentEvent) => void;
@@ -658,6 +689,63 @@ Response format (important):
 **Language rule (CRITICAL)**: Always respond in the SAME language as the user's message. If the user writes in Chinese, respond in Chinese. If the user writes in English, respond in English. Match the user's language exactly.`;
 
 
+/** 一轮 Agent 的上下文运行态：before_prompt_build 钩子只拿得到 sessionId，这里按对话挂一份 */
+interface ActiveRun {
+  ownerId: string;
+  chatId: string;
+  plan: ContextPlan;
+  source: WindowSource;
+  /** 已经算好的历史装箱结果，钩子直接拿去替换占位 */
+  packed: PackedHistory;
+  modelLabel: string;
+}
+
+/**
+ * 把手填的上下文窗口归一。
+ *
+ * 空 / 0 / 小于 1k 一律当作「自动」（null）：那种值只可能是手滑或脏数据，
+ * 留着会让预算算出一个根本跑不了的数。
+ */
+function normalizeContextWindow(value: unknown): number | null {
+  if (value === null || value === undefined || value === '') return null;
+  const n = Math.floor(Number(value));
+  if (!Number.isFinite(n) || n < 1000) return null;
+  return Math.min(MAX_CONTEXT_WINDOW, n);
+}
+
+/**
+ * 把 agent-core 生成的 <conversation_history> 摘要占位换成真正装箱过的历史。
+ *
+ * engine.buildHistoryMessages 无论历史多长都会把整段压成 ≤800 字符（工具结果只剩 150 字），
+ * 于是第二轮就「忘了」上一轮跑的什么命令、输出了什么。这里在 before_prompt_build
+ * （每次迭代都触发，messages 是引用、可直接改）把占位替换成：
+ *   摘要（user + assistant 确认对，仅发生压缩时）+ 最近若干轮的原生消息。
+ * 原生消息保住了 tool_call / tool 结果的配对，模型看到的是真实发生过的事。
+ *
+ * 找不到占位（历史为空 / engine 版本变化）就什么都不做：宁可少注入，
+ * 也不能把一条来路不明的消息插进 prompt。
+ */
+function applyPackedHistory(messages: Message[], packed: PackedHistory): boolean {
+  if (!messages.length || !packed.recent.length) return false;
+  const start = messages.findIndex(
+    (message) => message.role === 'user'
+      && typeof message.content === 'string'
+      && message.content.startsWith('<conversation_history>'),
+  );
+  if (start < 0) return false;
+  // 占位后面那条是 engine 固定的确认语句，一起换掉
+  let end = start + 1;
+  if (messages[end]?.role === 'assistant') end += 1;
+  const injected: Message[] = [];
+  if (packed.summary) {
+    injected.push({ role: 'user', content: `<conversation_history>\n${packed.summary}\n</conversation_history>` });
+    injected.push({ role: 'assistant', content: '好的，我已了解之前的对话内容。请告诉我您现在的需求。' });
+  }
+  injected.push(...(packed.recent as unknown as Message[]));
+  messages.splice(start, end - start, ...injected);
+  return true;
+}
+
 // ============================================================
 // AIService — 底层 AI 能力委托给 @cicctencent/agent-core
 // ============================================================
@@ -695,6 +783,14 @@ export class AIService {
    * （先 mkdir -p、再 cat heredoc），并行之后顺序就没了。
    */
   private chatCommandLocks = new Map<string, Promise<unknown>>();
+  /**
+   * 本轮 Agent 的上下文运行态（key = ownerId:chatId）。
+   * before_prompt_build 钩子只拿得到 sessionId（=chatId），拿不到这一轮的事件回调与
+   * 历史快照，所以在这里挂一份；run 结束按 controller 归属清掉，避免误删新的一轮。
+   */
+  private activeRuns = new Map<string, ActiveRun>();
+  /** engine 缓存对应的预算指纹：contextBudget 是构造时固化的，指纹变了必须重建引擎 */
+  private enginePlanKeys = new Map<string, string>();
 
   // ---- 状态 ----
   private loadedSessions = new Set<string>();
@@ -708,7 +804,13 @@ export class AIService {
   private batch?: IBatchRunner;
   /** 错误指纹（P4）：与审计同挂在 after_tool 上，只做聚合记账 */
   private fingerprints?: FingerprintService;
-  private readonly MAX_MESSAGES = 50;
+  /**
+   * 读写历史时的条数兜底。
+   *
+   * 真正决定「带多少」的是 packHistory 的 token 装箱；这里只是不让一条异常长的
+   * 会话把 DB 行和一次读取撑爆。旧值 50 会让装箱无料可装 —— 历史在入库时就被砍了。
+   */
+  private readonly MAX_STORED_MESSAGES = 400;
   private readonly MAX_AGENT_ITERATIONS = 15;
 
   constructor(
@@ -786,6 +888,7 @@ export class AIService {
         costTierSource: row.costTierSource,
         priceIn: row.priceIn,
         priceOut: row.priceOut,
+        contextWindow: row.contextWindow,
         sortOrder: row.sortOrder,
       });
     }
@@ -821,26 +924,65 @@ export class AIService {
     return provider;
   }
 
-  /** 不传 profileId 清该账号全部：改配置后旧 provider 里的 Key/模型已经不对了 */
+  /**
+   * 不传 profileId 清该账号全部：改配置后旧 provider 里的 Key/模型已经不对了。
+   * engine 的 key 后面还带着终端会话（`owner:profile:terminal`），必须按前缀清，
+   * 否则改完 Key / 模型 / 窗口，旧引擎会继续按旧配置跑到进程重启。
+   */
   private resetProviderAndEngine(ownerId: string, profileId?: string): void {
     const prefix = `${ownerId}:`;
     if (profileId) {
+      const enginePrefix = `${ownerId}:${profileId}:`;
       this.providers.delete(`${ownerId}:${profileId}`);
-      this.engines.delete(`${ownerId}:${profileId}`);
+      for (const key of [...this.engines.keys()]) if (key.startsWith(enginePrefix)) this.engines.delete(key);
+      for (const key of [...this.enginePlanKeys.keys()]) if (key.startsWith(enginePrefix)) this.enginePlanKeys.delete(key);
       return;
     }
     for (const key of [...this.providers.keys()]) if (key.startsWith(prefix)) this.providers.delete(key);
     for (const key of [...this.engines.keys()]) if (key.startsWith(prefix)) this.engines.delete(key);
+    for (const key of [...this.enginePlanKeys.keys()]) if (key.startsWith(prefix)) this.enginePlanKeys.delete(key);
   }
 
-  private async getEngine(ownerId: string, profile: AIProfile, terminalSessionId: string): Promise<AgentEngine | undefined> {
+  /**
+   * 这套配置的上下文预算。
+   *
+   * 窗口来源顺序：手填 → 定价目录的 context_length → 保守默认（见 ai-context）。
+   * agent-core 的预算是构造引擎时固化的（不传就一律 100000），所以调用方在
+   * 窗口变化时必须重建引擎（getEngine 用预算指纹自己判）。
+   */
+  private resolveContextPlan(profile: AIProfile): { plan: ContextPlan; source: WindowSource } {
+    const resolution = resolveContextWindow({
+      contextWindow: profile.contextWindow,
+      provider: profile.provider,
+      model: profile.model,
+    });
+    return {
+      plan: planContext(resolution.window, profile.maxTokens),
+      source: resolution.source,
+    };
+  }
+
+  private async getEngine(
+    ownerId: string,
+    profile: AIProfile,
+    terminalSessionId: string,
+  ): Promise<{ engine: AgentEngine; plan: ContextPlan; source: WindowSource } | undefined> {
     const provider = await this.ensureLLMProvider(ownerId, profile);
     if (!provider) return undefined;
 
     // 缓存 key 必须带终端会话：hooks 里的审计要记「命令在哪个终端里跑的」，
     // 这是构造时闭包进去的，同一套配置在不同终端之间不能共用同一个 engine。
     const cacheKey = `${ownerId}:${profile.id}:${terminalSessionId}`;
+    const { plan, source } = this.resolveContextPlan(profile);
+    // 预算变了就必须换引擎：contextBudget / maxMessages 都是构造时固化的，
+    // 沿用旧引擎等于「用户改了窗口但没生效」。指纹单独存，不去动 key 的尾部格式
+    // （stopAgent / clearHistory 是按 `...:chatId` 后缀找引擎的）。
+    const planKey = `${plan.maxContextTokens}:${plan.maxMessages}:${plan.maxToolOutput}`;
     let engine = this.engines.get(cacheKey);
+    if (engine && this.enginePlanKeys.get(cacheKey) !== planKey) {
+      engine = undefined;
+      this.engines.delete(cacheKey);
+    }
     if (!engine) {
       engine = new AgentEngine({
         llmProvider: provider,
@@ -849,12 +991,19 @@ export class AIService {
         securityGuard: this.securityGuard,
         basePrompt: AGENT_SYSTEM_PROMPT,
         maxIterations: this.MAX_AGENT_ITERATIONS,
-        maxMessages: this.MAX_MESSAGES,
+        maxMessages: plan.maxMessages,
+        // 不传 contextBudget 时 agent-core 一律按 100000 算：200k 的窗口只用一半，
+        // 32k 的端点则得等 API 报 context_length_exceeded 再压缩重试。
+        contextBudget: {
+          maxContextTokens: plan.maxContextTokens,
+          maxToolOutput: plan.maxToolOutput,
+        },
         hooks: this.buildHooks(ownerId, terminalSessionId),
       });
       this.engines.set(cacheKey, engine);
+      this.enginePlanKeys.set(cacheKey, planKey);
     }
-    return engine;
+    return { engine, plan, source };
   }
 
   /**
@@ -922,6 +1071,20 @@ export class AIService {
       });
     }
 
+    // 上下文注入：engine.buildHistoryMessages 会把整段跨轮历史压成 ≤800 字符，
+    // 这里用 ai-context 的装箱结果把它替换掉。只在第一次迭代做：后面几轮里
+    // state.messages 已经包含本轮的原生工具往返，不需要也不应该再动。
+    hooks.push({
+      name: 'inject-packed-history',
+      event: 'before_prompt_build' as const,
+      handler: async (ctx) => {
+        if (ctx.iteration !== 1 || !ctx.messages?.length) return;
+        const run = this.activeRuns.get(`${ownerId}:${ctx.sessionId || ''}`);
+        if (!run || !run.packed.recent.length) return;
+        applyPackedHistory(ctx.messages, run.packed);
+      },
+    });
+
     return hooks;
   }
 
@@ -956,6 +1119,7 @@ export class AIService {
       costTierSource: profile.costTierSource || 'manual',
       priceIn: profile.priceIn ?? null,
       priceOut: profile.priceOut ?? null,
+      contextWindow: profile.contextWindow ?? null,
       sortOrder: profile.sortOrder,
     }, profile.id);
   }
@@ -1042,6 +1206,10 @@ export class AIService {
       costTierSource,
       priceIn: existing?.priceIn ?? null,
       priceOut: existing?.priceOut ?? null,
+      // 窗口只在请求显式带了字段时才改：前端「清空输入框」= 回到自动（null）
+      contextWindow: input.contextWindow !== undefined
+        ? normalizeContextWindow(input.contextWindow)
+        : (existing?.contextWindow ?? null),
       sortOrder: input.sortOrder ?? existing?.sortOrder ?? list.length,
     };
     if (!profile.model) throw new Error('模型名称不能为空');
@@ -2746,17 +2914,19 @@ export class AIService {
     }
 
     const ctrl = new AbortController();
-    this.abortControllers.set(this.abortKey(ownerId, chatId), ctrl);
+    const runKey = this.abortKey(ownerId, chatId);
+    this.abortControllers.set(runKey, ctrl);
 
     let lastError = '';
     try {
       for (let attempt = 0; attempt < chain.length; attempt++) {
         const profile = chain[attempt];
-        const engine = await this.getEngine(ownerId, profile, terminalSessionId);
-        if (!engine) {
+        const picked = await this.getEngine(ownerId, profile, terminalSessionId);
+        if (!picked) {
           lastError = `provider unavailable: ${profile.id}`;
           continue;
         }
+        const { engine, plan, source } = picked;
 
         const modelLabel = profile.label || profile.model || profile.id;
         const route = decision
@@ -2769,6 +2939,35 @@ export class AIService {
         if (attempt > 0) {
           console.warn(`[AIService] 降级重试 -> ${modelLabel}(${profile.id})，上一轮失败：${lastError}`);
         }
+
+        // 历史装箱：把真实历史按这套配置的窗口装进 prompt。
+        // 上一轮失败没产出回答时，历史尾部可能已经是本轮这条消息，先摘掉再装，
+        // 否则它会既出现在历史里、又作为当前消息出现两遍。
+        const lastSaved = savedHistory[savedHistory.length - 1];
+        const replayOfCurrentTurn = !!lastSaved
+          && lastSaved.role === 'user'
+          && textOf((lastSaved as any).content) === userMessage;
+        const packable = replayOfCurrentTurn ? savedHistory.slice(0, -1) : savedHistory;
+        // 只把 65% 给历史：剩下的留给 system prompt、终端输出与本轮的工具往返
+        const packed = packHistory(
+          packable as unknown as ChatMessageLike[],
+          Math.floor(plan.maxContextTokens * 0.65),
+          plan.maxToolOutput,
+        );
+        this.activeRuns.set(runKey, { ownerId, chatId, plan, source, packed, modelLabel });
+        // 前端头部显示「这轮带了多少上下文 / 模型窗口多大」：压了多少也一并告知
+        eventCallback({
+          type: 'context_usage',
+          context: {
+            used: packed.tokens,
+            window: plan.window,
+            source,
+            modelLabel,
+            compacted: packed.compacted,
+            collapsed: packed.collapsed,
+            maxMessages: plan.maxMessages,
+          },
+        });
 
         engine.setHistory(chatId, savedHistory);
         let produced = false;
@@ -2864,9 +3063,11 @@ export class AIService {
       eventCallback({ type: 'error', error: lastError || 'All models are unavailable, please check AI settings.' });
     } finally {
       // 只清自己那一份：中止后 provider 可能晚很久才真正结束，
-      // 那时代替它跑的下一轮已经注册了新 controller，按 key 无脑删会把新一轮的停用能力删掉
-      if (this.abortControllers.get(this.abortKey(ownerId, chatId)) === ctrl) {
-        this.abortControllers.delete(this.abortKey(ownerId, chatId));
+      // 那时代替它跑的下一轮已经注册了新 controller，按 key 无脑删会把新一轮的停用能力删掉。
+      // 上下文运行态跟着 controller 一起清：否则上一轮的装箱结果会漏给下一轮。
+      if (this.abortControllers.get(runKey) === ctrl) {
+        this.abortControllers.delete(runKey);
+        this.activeRuns.delete(runKey);
       }
     }
   }
@@ -3107,9 +3308,11 @@ export class AIService {
     if (!provider) throw new Error('API Key not configured. Please set it in AI settings.');
 
     const history = (await this.loadChatMessages(ownerId, chatId)) || [];
+    // 无工具问答同样按窗口装箱：整段历史直给模型，对话一长必被 API 拒绝
+    const { plan } = this.resolveContextPlan(profile);
     const messages: Message[] = [{ role: 'system', content: AGENT_SYSTEM_PROMPT }];
     if (context) messages.push({ role: 'system', content: `Recent terminal output:\n\`\`\`\n${context}\n\`\`\`` });
-    messages.push(...history);
+    messages.push(...this.buildPackedMessages(history, plan));
     messages.push({ role: 'user', content: userMessage });
     history.push({ role: 'user', content: userMessage });
 
@@ -3146,9 +3349,11 @@ export class AIService {
     if (!provider) throw new Error('API Key not configured. Please set it in AI settings.');
 
     const history = (await this.loadChatMessages(ownerId, chatId)) || [];
+    // 无工具问答同样按窗口装箱：整段历史直给模型，对话一长必被 API 拒绝
+    const { plan } = this.resolveContextPlan(profile);
     const messages: Message[] = [{ role: 'system', content: AGENT_SYSTEM_PROMPT }];
     if (context) messages.push({ role: 'system', content: `Recent terminal output:\n\`\`\`\n${context}\n\`\`\`` });
-    messages.push(...history);
+    messages.push(...this.buildPackedMessages(history, plan));
     messages.push({ role: 'user', content: userMessage });
     history.push({ role: 'user', content: userMessage });
 
@@ -3196,9 +3401,29 @@ export class AIService {
     return this.loadChatMessages(ownerId, sessionId);
   }
 
+  /**
+   * 把持久化历史装成一次无工具问答的上下文（system 之外的部分）。
+   *
+   * 旧实现在 chat() 里把整段历史直接塞给模型：对话一长，先把窗口打爆再收 400。
+   * 这里和 Agent 路径用同一套装箱，更早的历史压成摘要。
+   */
+  private buildPackedMessages(history: Message[], plan: ContextPlan): Message[] {
+    const packed = packHistory(
+      history as unknown as ChatMessageLike[],
+      Math.floor(plan.maxContextTokens * 0.65),
+      plan.maxToolOutput,
+    );
+    const out: Message[] = [];
+    if (packed.summary) {
+      out.push({ role: 'system', content: `<conversation_history>\n${packed.summary}\n</conversation_history>` });
+    }
+    out.push(...(packed.recent as unknown as Message[]));
+    return out;
+  }
+
   private async saveChatMessages(ownerId: string, sessionId: string, messages: Message[]): Promise<void> {
     try {
-      await saveChatMessagesRow(ownerId, sessionId, messages.slice(-this.MAX_MESSAGES));
+      await saveChatMessagesRow(ownerId, sessionId, messages.slice(-this.MAX_STORED_MESSAGES));
     } catch (error: any) {
       // 上下文写失败不该让对话本身失败，但必须留痕：否则下一轮会“失忆”而无从查起
       console.error('[AIService] Failed to save chat messages:', error.message);
@@ -3209,7 +3434,7 @@ export class AIService {
     try {
       const messages = await loadChatMessagesRow(ownerId, sessionId);
       if (!messages || messages.length === 0) return null;
-      return messages.slice(-this.MAX_MESSAGES) as Message[];
+      return messages.slice(-this.MAX_STORED_MESSAGES) as Message[];
     } catch (error: any) {
       console.error('[AIService] Failed to load chat messages:', error.message);
       return null;

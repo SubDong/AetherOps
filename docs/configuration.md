@@ -287,6 +287,7 @@ statement text with whitespace normalized.
 | `0011-collaboration` | `alerts.assignee_id` / `alerts.incident_id` plus `idx_alerts_assignee` / `idx_alerts_incident`; new `incidents` (one row per owner / connection event, `open` / `resolved`, `alert_count` refreshed from the alerts table) and `alert_oncall` (account + minute-of-day shift, primary key `(owner_id, user_id, start_minute)`) |
 | `0012-watch-tokens` | New `auth_watch_tokens`: one row per wallboard read-only token (`owner_id`, `label`, `token_hash`, `created_at`, `expires_at`, `revoked_at`, `last_used_at`). It is a table rather than Redis because such tokens must be listable and individually revocable, and must **not** consume the "one login session per account" slot |
 | `0013-auth-sessions` | New `auth_sessions`: the login tokens used in lite mode (`token_hash` primary key, `user_id` unique index, `payload`, `issued_at`, `expires_at`). The table is created on MySQL too, so both backends share one migration chain; enterprise tokens still go to Redis |
+| `0014-ai-context-window` | `ai_config.context_window` (tokens). `NULL` = auto: the model's `context_length` in the pricing catalog, falling back to 32,768. A hand-typed value wins and is never overwritten by a later catalog refresh — the same rule `cost_tier_source` already follows |
 
 Schema constraints worth knowing if you intend to add a migration:
 
@@ -336,7 +337,7 @@ node scripts/migrate.mjs --force     # ignore checksum mismatch / already-applie
 |------|-------|-----------|
 | SSH connections (host, user, auth type, startup script) | `connections` (enterprise MySQL / lite SQLite, owner-scoped) | Passwords / keys / passphrases as `enc:v1:` AES-256-GCM |
 | Terminal session metadata | `sessions` | no |
-| AI provider profiles (base URL, model, temperature, tier, prices) | `ai_config` | API key as `enc:v1:` |
+| AI provider profiles (base URL, model, temperature, tier, prices, context window) | `ai_config` | API key as `enc:v1:` |
 | Conversations and messages | `ai_chats`, `ai_history`, `ai_messages` | no |
 | Token usage and cost | `ai_usage` | no |
 | Budget caps | `ai_budget` | no |

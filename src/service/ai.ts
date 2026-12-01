@@ -32,6 +32,13 @@ export interface AIProfile {
   /** 美元 / 1M token；null=定价目录里没查到 */
   priceIn?: number | null;
   priceOut?: number | null;
+  /**
+   * 上下文窗口（token）；null / 不传 = 自动。
+   *
+   * 自动时服务端按定价目录的 context_length 推断，查不到用保守默认值；
+   * 手填后不再被自动覆盖。
+   */
+  contextWindow?: number | null;
   sortOrder: number;
 }
 

@@ -11,6 +11,7 @@ import { ALERTS_SQL } from './0010-alerts';
 import { COLLABORATION_SQL } from './0011-collaboration';
 import { WATCH_TOKENS_SQL } from './0012-watch-tokens';
 import { AUTH_SESSIONS_SQL, AUTH_SESSIONS_SQLITE_SQL } from './0013-auth-sessions';
+import { AI_CONTEXT_WINDOW_SQL, AI_CONTEXT_WINDOW_SQLITE_SQL } from './0014-ai-context-window';
 
 /**
  * 迁移清单。
@@ -56,6 +57,7 @@ export const MIGRATIONS: Migration[] = [
   { version: '0011', name: 'collaboration', sql: COLLABORATION_SQL },
   { version: '0012', name: 'watch-tokens', sql: WATCH_TOKENS_SQL },
   { version: '0013', name: 'auth-sessions', sql: AUTH_SESSIONS_SQL, sqliteSql: AUTH_SESSIONS_SQLITE_SQL },
+  { version: '0014', name: 'ai-context-window', sql: AI_CONTEXT_WINDOW_SQL, sqliteSql: AI_CONTEXT_WINDOW_SQLITE_SQL },
 ];
 
 /** 供 CLI 导出 .sql 文本 */

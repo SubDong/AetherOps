@@ -20,6 +20,11 @@ export interface ModelPrice {
   outputPerM: number;
   /** 命中的目录条目，便于在界面上说明依据 */
   catalogId: string;
+  /**
+   * 上下文窗口（token）。同一模型有多个条目时取最小的那个 —— 见 putEntry 的取舍说明。
+   * null 表示目录里没标，调用方要用保守默认值。
+   */
+  contextLength: number | null;
 }
 
 interface CatalogState {
@@ -79,11 +84,31 @@ function toPerMillion(value: any): number | null {
   return Math.round(n * 1e6 * 1e6) / 1e6;
 }
 
+/** 窗口字段直接是 token 数；小于 1k 的视为脏数据（目录里偶有 0 / 空串） */
+function toContextLength(value: any): number | null {
+  const n = Number(value);
+  if (!Number.isFinite(n) || n < 1000) return null;
+  return Math.floor(n);
+}
+
 function putEntry(map: Map<string, ModelPrice>, key: string, price: ModelPrice): void {
   if (!key) return;
   const prev = map.get(key);
-  // 同名冲突（不同厂商的同名模型）取更贵者，成本估算偏保守
-  if (!prev || blendedPrice(price) > blendedPrice(prev)) map.set(key, price);
+  if (!prev) {
+    map.set(key, price);
+    return;
+  }
+  // 同名冲突（不同厂商的同名模型）时两个字段的取舍方向相反，不是笔误：
+  // 成本估算偏保守 → 价格取贵的；上下文预算偏保守 → 窗口取小的。
+  // 窗口取大，32k 的端点会直接把请求打爆，而那是不可恢复的失败。
+  const contextLength = prev.contextLength !== null && price.contextLength !== null
+    ? Math.min(prev.contextLength, price.contextLength)
+    : (prev.contextLength ?? price.contextLength);
+  if (blendedPrice(price) > blendedPrice(prev)) {
+    map.set(key, { ...price, contextLength });
+  } else if (contextLength !== prev.contextLength) {
+    map.set(key, { ...prev, contextLength });
+  }
 }
 
 function parseCatalog(payload: any): Map<string, ModelPrice> {
@@ -96,10 +121,13 @@ function parseCatalog(payload: any): Map<string, ModelPrice> {
     const outputPerM = toPerMillion(item?.pricing?.completion);
     // 两个都为 null 说明这条没有可用价格（部分模型只标了部分字段）
     if (inputPerM === null && outputPerM === null) continue;
+    // 目录里叫 context_length（OpenRouter 的口径：输入+输出的总窗口）
+    const contextLength = toContextLength(item?.context_length);
     const price: ModelPrice = {
       inputPerM: inputPerM ?? 0,
       outputPerM: outputPerM ?? 0,
       catalogId: id,
+      contextLength,
     };
     putEntry(entries, id, price);
     putEntry(entries, normalizeModelKey(id), price);
@@ -200,6 +228,14 @@ export function lookupPrice(provider: string, model: string): ModelPrice | null 
     if (hit) return hit;
   }
   return null;
+}
+
+/**
+ * 目录里的上下文窗口。命不中返回 null，调用方自己决定保守默认值 ——
+ * 这里不替上层编一个数字：窗口猜大了是不可恢复的 400，猜小了只是少用几个 token。
+ */
+export function lookupContextLength(provider: string, model: string): number | null {
+  return lookupPrice(provider, model)?.contextLength ?? null;
 }
 
 export function getCatalogStatus(): { available: boolean; ok: boolean; ageMs: number; size: number } {

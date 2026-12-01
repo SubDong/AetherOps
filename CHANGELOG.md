@@ -15,6 +15,40 @@ predates one — that you run.
 
 ## [Unreleased]
 
+### Added
+
+- **The assistant now fills the model's context window with real history instead of a fixed 100k budget
+  and an 800-character summary.** Every provider profile carries a context window (`ai_config.context_window`,
+  migration `0014`): empty means *auto* — the `context_length` of that model in the pricing catalog, with a
+  conservative 32,768 fallback — and a hand-typed value wins over the catalog and is never overwritten by a
+  later refresh, the same rule a hand-set cost tier already follows. The window is turned into a budget when
+  the engine is built (`server/service/ai-context.ts`): `maxContextTokens` is the window minus an output
+  reserve (`maxTokens`, clamped to 2 048 … 40 % of the window), `maxToolOutput` is 12 % of that budget clamped
+  to 4 000 … 32 000 characters, `maxMessages` is budget / 2 000 clamped to 50 … 400 — previously `agent-core`
+  fell back to 100 000 tokens whatever the model was, so a 200k window ran at half capacity and a 32k one only
+  found out when the provider answered `context_length_exceeded`. History is then packed rather than replayed:
+  the most recent whole turns travel verbatim (so `tool_calls` and their `tool` results stay paired, over-long
+  results truncated head+tail with the omitted count written inline), older turns collapse into one structured
+  summary capped at 25 % of the budget, and a turn that alone exceeds the budget keeps its place with its tool
+  results squeezed to a quarter of it. A `before_prompt_build` hook on the first iteration replaces the
+  `<conversation_history>` pair that `agent-core` builds (itself a ≤800-character compression) with the packed
+  history, and the stored-history cap moved from 50 to 400 messages, since the packing — not the row count —
+  decides how much actually rides along. Each answer in the panel shows `used / window`, marked *earlier turns
+  compacted* when the summary path was taken, with the window's origin (manual / catalog / default) in the
+  tooltip, and the numbers come back with the transcript instead of being recomputed. **Boundary:** the budget
+  is fixed per engine, so editing the window rebuilds the engine on the next turn while a running turn keeps
+  the one it started with; a window larger than the model's real limit is not caught here, it fails at the
+  provider; the summary is text, not a re-query, so a fact that never made it in is gone; nothing is offloaded
+  to disk, so a single result bigger than the cap is trimmed rather than kept whole; the token estimate is
+  deliberately rough (CJK 1 token/char, otherwise 4 chars/token) and `agent-core` still counts exactly for its
+  own compaction. Asserted in `scripts/verify-p8-context.mjs` (60 assertions: window precedence, budget
+  scaling, the token estimator, packing with `tool` / `tool_calls` pair integrity at every step, the engine
+  contract — the budget reaches the engine and a changed window rebuilds it — and the hook that swaps
+  `agent-core`'s placeholder for the packed history; the two catalog-dependent assertions report SKIP when
+  the catalog cannot be fetched, leaving 58 passing). Documented under *Context window and history packing* in
+  [docs/ai-models-and-cost.md](docs/ai-models-and-cost.md#context-window-and-history-packing) /
+  [docs/ai-models-and-cost.zh.md](docs/ai-models-and-cost.zh.md#上下文窗口与历史装箱).
+
 ### Changed
 
 - **A command that needs approval now stops the turn instead of being reported back to the model.**
@@ -47,6 +81,23 @@ predates one — that you run.
 
 ### Fixed
 
+- **`0014` was the only `ALTER` migration without the re-entrancy probe.** It opened with a bare
+  `ALTER TABLE ai_config ADD COLUMN`, while every other `ALTER` since 0002 sits behind an `information_schema`
+  existence check plus `PREPARE`. The migrator records a version only after the whole file succeeds, so an
+  `ALTER` that landed while the `schema_version` insert did not would be re-run on the next start and die on
+  `ER_DUP_FIELDNAME`, blocking startup. It now follows the same pattern; the bare statement moved to
+  `sqliteSql`, where DDL runs inside a transaction and needs no probe.
+
+- **Changing a model configuration left the old engine serving the old settings.** `resetProviderAndEngine`
+  deleted `engines` entries by `ownerId:profileId`, but the cache key is `ownerId:profileId:terminalSessionId`,
+  so the delete never matched and an engine kept its stale provider, key and model until the process
+  restarted. It now clears by prefix (`startsWith`), together with the new budget fingerprint map. The same
+  fingerprint is what makes a window change take effect: the engine is rebuilt when the derived budget differs
+  from the one it was constructed with.
+- **`packHistory` could return a single turn larger than the budget.** The over-sized-turn fallback sat inside
+  `if (!kept.length)` after a loop that always keeps at least the newest turn, so it could never run: one huge
+  tool result went out at `maxToolOutput` characters regardless of the budget. The check now runs before the
+  loop — a turn that alone exceeds the budget is kept and its tool results squeezed to a quarter of it.
 - **The approval card stayed on "Confirming…" forever.** `approveStep` moved the card to `approving` and
   waited for `confirm_approved`, and that handler treated `approving` as a duplicate delivery and returned
   early — the one state that was actually waiting for the event was the state that ignored it, so the token

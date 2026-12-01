@@ -196,6 +196,21 @@
               <label class="form-label">{{ t('ai.temperature') }}</label>
               <input type="number" class="form-control form-control-sm" v-model.number="form.temperature" min="0" max="2" step="0.1">
             </div>
+            <div class="col-6">
+              <label class="form-label">{{ t('ai.contextWindow') }}</label>
+              <input
+                type="number"
+                class="form-control form-control-sm"
+                v-model.number="form.contextWindow"
+                min="1000"
+                step="1000"
+                :placeholder="t('ai.contextWindowAuto')"
+              >
+            </div>
+          </div>
+          <small class="form-text text-muted d-block mb-3">{{ t('ai.contextWindowHint') }}</small>
+
+          <div class="row mb-3">
             <div class="col-6 d-flex align-items-end">
               <div class="form-check">
                 <input class="form-check-input" type="checkbox" id="ai-model-enabled" v-model="form.enabled">
@@ -277,6 +292,8 @@ interface AIProfileForm {
   model: string;
   maxTokens: number;
   temperature: number;
+  /** 上下文窗口（token）；null = 自动（按定价目录推断） */
+  contextWindow: number | null;
   costTier: number;
   costTierSource: 'auto' | 'manual';
   sortOrder: number;
@@ -291,6 +308,8 @@ const defaultForm = (): AIProfileForm => ({
   model: 'gpt-4o-mini',
   maxTokens: 2000,
   temperature: 0.7,
+  // 空 = 自动：保存时由服务端按定价目录的 context_length 推，查不到用保守默认
+  contextWindow: null,
   // 0 只是新建时的「未定」占位，不会提交；档位由保存时的自动分析给出
   costTier: 0,
   costTierSource: 'auto',
@@ -378,6 +397,7 @@ function syncForm() {
     model: p.model,
     maxTokens: p.maxTokens ?? 2000,
     temperature: p.temperature ?? 0.7,
+    contextWindow: p.contextWindow ?? null,
     costTier: p.costTier ?? 3,
     costTierSource: p.costTierSource || 'auto',
     sortOrder: p.sortOrder ?? 0,
@@ -420,6 +440,8 @@ async function saveSettings() {
     delete payload.costTierSource;
     // 0 是新建时的占位值，不能当成用户选了数字
     if (!tierTouched.value || !form.costTier) delete payload.costTier;
+    // 输入框清空时 v-model.number 留下的是空串，语义就是「回到自动」
+    if (payload.contextWindow === '' || payload.contextWindow === undefined) payload.contextWindow = null;
     const saved = await aiService.saveProfile(payload);
     toast.success(t('ai.modelSaved'));
     selectedId.value = saved?.id || form.id || AUTO_MODEL_ID;
