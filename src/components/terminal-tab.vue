@@ -198,6 +198,12 @@ import { useDraggableFloating } from '@/utils/draggable';
 import * as terminalService from '@/service/terminal';
 import { prompt } from '@/components/prompt';
 import { sealSecret } from '@/utils/transport-crypto';
+import {
+  MAX_RECONNECT_ATTEMPTS,
+  MAX_AUTH_UNAVAILABLE_ATTEMPTS,
+  decideReconnect,
+  isAuthUnavailableClose,
+} from '@/utils/reconnect-policy';
 import { loadTerminalBuffer, saveTerminalBuffer, MAX_BUFFER_CHARS } from '@/utils/workspace-snapshot';
 
 const { t } = useI18n();
@@ -844,34 +850,40 @@ function connectWebSocket() {
     if (status.value !== 'disconnected' && status.value !== 'reconnecting') {
       setStatus('disconnected');
     }
-    // WebSocket 断开后自动尝试重连
-    scheduleReconnect();
+    // close code 要传下去：1011 = 鉴权后端不可用（数据库抖一下），与「SSH 断了」是两种故障，
+    // 预算必须分开算（见 utils/reconnect-policy）。IPC 适配器没有 code，走普通预算。
+    scheduleReconnect(event?.code);
   };
 }
 
 // 重连相关
 let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
 let reconnectAttempts = 0;
-const MAX_RECONNECT_ATTEMPTS = 5;
-const RECONNECT_BASE_DELAY = 2000; // 基础延迟 2 秒
+// 1011（鉴权后端不可用）单独计数：它和「SSH 断了」是两种故障，共用一份预算的话，
+// 数据库抖 30 秒就把普通断开的 5 次机会用光，恢复后终端也不再连（见 utils/reconnect-policy）
+let authUnavailableAttempts = 0;
+// 仅供「正在重连」提示行挑文案与计数：setStatus('reconnecting') 在递增之前调用
+let reconnectAuthDown = false;
 
-function scheduleReconnect() {
+function scheduleReconnect(closeCode?: number) {
   if (disposed) return;
-  if (reconnectAttempts >= MAX_RECONNECT_ATTEMPTS) {
-    console.log('[TerminalTab] Max reconnect attempts reached');
+  const authDown = isAuthUnavailableClose(closeCode);
+  const decision = decideReconnect(authDown, authDown ? authUnavailableAttempts : reconnectAttempts);
+  if (!decision.retry) {
+    console.log('[TerminalTab] Max reconnect attempts reached' + (authDown ? ' (auth backend unavailable)' : ''));
     if (terminal) {
-      terminal.writeln(`\x1b[31m✗ ${t('tab.maxReconnectReached')}\x1b[0m`);
+      // 1011 耗尽要说清原因：令牌没坏，是鉴权后端一直查不了，恢复后右键「重连」即可
+      terminal.writeln(`\x1b[31m✗ ${t(authDown ? 'tab.authUnavailableGiveUp' : 'tab.maxReconnectReached')}\x1b[0m`);
     }
     return;
   }
-  const delay = RECONNECT_BASE_DELAY * Math.pow(1.5, reconnectAttempts);
-  console.log(`[TerminalTab] Scheduling reconnect in ${delay}ms (attempt ${reconnectAttempts + 1})`);
+  console.log(`[TerminalTab] Scheduling reconnect in ${decision.delay}ms (attempt ${decision.attempt}/${decision.limit}${authDown ? ', auth backend unavailable' : ''})`);
   reconnectTimer = setTimeout(() => {
-    reconnect();
-  }, delay);
+    reconnect(authDown);
+  }, decision.delay);
 }
 
-function reconnect() {
+function reconnect(authDown = false) {
   if (disposed) return;
   // 清除之前的重连定时器
   if (reconnectTimer) {
@@ -880,8 +892,10 @@ function reconnect() {
   }
 
   console.log('[TerminalTab] Reconnecting...');
+  reconnectAuthDown = authDown;
   setStatus('reconnecting');
-  reconnectAttempts++;
+  if (authDown) authUnavailableAttempts++;
+  else reconnectAttempts++;
 
   if (!ws || ws.readyState === WebSocket.CLOSED || ws.readyState === WebSocket.CLOSING) {
     // WebSocket 已断开，重新建立连接
@@ -1150,6 +1164,7 @@ function handleServerMessage(msg: WSMessage) {
       }
       if (msg.data === 'connected') {
         reconnectAttempts = 0; // 重置重连计数
+        authUnavailableAttempts = 0; // 1011 预算一起重置：连上了说明鉴权后端已恢复
         serverShellPasswordAttempts = 0; // 口令已通过，下次不要弹框
         setStatus('connected', msg.sessionId);
       }
@@ -1352,9 +1367,13 @@ function writeStatusToTerminal(s: typeof status.value, detail?: string) {
     case 'disconnected':
       terminal.writeln(`\x1b[90m⚠ ${t('tab.disconnected')}\x1b[0m`);
       break;
-    case 'reconnecting':
-      terminal.writeln(`\x1b[33m⟳ ${t('tab.reconnecting')} (${reconnectAttempts + 1}/${MAX_RECONNECT_ATTEMPTS})\x1b[0m`);
+    case 'reconnecting': {
+      // 计数在 setStatus 之后才递增，所以这里 +1 才是「即将进行的第几次」
+      const used = reconnectAuthDown ? authUnavailableAttempts : reconnectAttempts;
+      const limit = reconnectAuthDown ? MAX_AUTH_UNAVAILABLE_ATTEMPTS : MAX_RECONNECT_ATTEMPTS;
+      terminal.writeln(`\x1b[33m⟳ ${t(reconnectAuthDown ? 'tab.reconnectingAuth' : 'tab.reconnecting')} (${used + 1}/${limit})\x1b[0m`);
       break;
+    }
   }
 }
 
@@ -1631,6 +1650,7 @@ async function handleContextCopyAll() {
 function handleContextReconnect() {
   hideTerminalContextMenu();
   reconnectAttempts = 0; // 手动重连重置计数，允许在自动重连耗尽后恢复
+  authUnavailableAttempts = 0; // 1011 预算同理解锁
   reconnect();
 }
 

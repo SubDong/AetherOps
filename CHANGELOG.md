@@ -319,6 +319,27 @@ predates one — that you run.
   throw, a valid token gets `503` / `1011` while a missing or bogus one still gets `401` / `1008`, the
   token stays in Redis with a positive TTL and its index intact, login keeps working because it reads by
   username, and the original token succeeds again once the query recovers.
+- **The terminal no longer gives up when the auth backend hiccups.** A WebSocket closed with `1011` means
+  the server could not read the account row — the token is fine and nobody is logged out — but
+  `terminal-tab.vue` treated every close code alike: five attempts with exponential backoff (about 26
+  seconds) and then the terminal stayed dead until someone reopened it, so a thirty-second database
+  hiccup looked exactly like a permanent outage. `src/utils/reconnect-policy.ts` now owns the budget and
+  splits it in two: `1011` gets its own counter, twelve attempts and a 30-second cap per delay (about 3.6
+  minutes in total, long enough to ride out a restart), while every other close code keeps the
+  five-attempt behaviour unchanged. The two budgets never spend each other, so a database hiccup cannot
+  use up the retries a genuinely dead SSH session needs. Both counters reset when the session reports
+  `connected` and when the user picks *Reconnect* from the right-click menu, and the terminal says which
+  case it is in — a new `tab.reconnectingAuth` line while retrying and `tab.authUnavailableGiveUp` once it
+  stops, instead of "max reconnect attempts reached" for a token that was never invalid. **Boundary:**
+  `1008` (invalid token, no terminal permission) and `1012` (graceful shutdown) deliberately stay on the
+  short budget, because an invalid token does not become valid by waiting; the Electron host has no
+  WebSocket close code at all — its IPC adapter reports `1000` — so this only changes the browser path,
+  and the desktop client still learns about an unavailable auth backend through an `error` message that
+  does not reconnect; the budget is plain arithmetic in one module so it can be tested without a browser,
+  but the wiring in the component is only checked statically, since this environment has no browser
+  automation. Asserted by a Node probe (68 assertions, not part of the repository): both delay sequences
+  and limits, that neither budget spends the other, the resets on connect and on a manual reconnect, that
+  a `NaN` counter can never reach `setTimeout`, and that the component passes the close code through.
 
 ## [0.1.5] — 2026-11-26
 

@@ -80,6 +80,8 @@ export default {
     connectingTo: '正在连接到 {host}...',
     connectionEstablished: '连接已建立',
     maxReconnectReached: '已达最大重连次数，请关闭标签后重新打开',
+    reconnectingAuth: '鉴权服务暂时不可用（数据库或缓存抖动），令牌未失效，正在重试...',
+    authUnavailableGiveUp: '鉴权服务持续不可用，已停止重连；恢复后请右键选择「重连」',
     restored: '页面已刷新，以上为刷新前的输出；会话已重新连接',
     passwordRequired: '需要「默认服务器 Shell」口令',
   },

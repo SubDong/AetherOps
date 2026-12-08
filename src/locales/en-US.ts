@@ -80,6 +80,8 @@ export default {
     connectingTo: 'Connecting to {host}...',
     connectionEstablished: 'Connection established',
     maxReconnectReached: 'Max reconnect attempts reached. Please close and reopen the tab.',
+    reconnectingAuth: 'Auth service temporarily unavailable (database or cache hiccup) - your token is still valid, retrying...',
+    authUnavailableGiveUp: 'Auth service stayed unavailable - stopped retrying; use Reconnect from the right-click menu once it recovers.',
     restored: 'Page reloaded — the output above is from before the refresh; the session has been reconnected',
     passwordRequired: 'Default Server Shell password required',
   },
