@@ -178,8 +178,10 @@ export async function getAlertById(ownerId: string, id: number): Promise<AlertRo
 
 /** 列表：按最近命中倒序；status 为空表示全部 */
 export async function listAlerts(ownerId: string, filter: AlertListFilter = {}): Promise<AlertRow[]> {
-  const limit = Math.min(Math.max(Number(filter.limit) || 50, 1), 200);
-  const offset = Math.max(Number(filter.offset) || 0, 0);
+  // Math.trunc：前端传 limit=1.5 时不能把小数直接拼进 SQL —— MySQL 与 SQLite 都会报语法错，
+  // 对外表现成一个 500。NaN / 0 已经由 `|| 50` 兜住，这里只管小数部分。
+  const limit = Math.min(Math.max(Math.trunc(Number(filter.limit) || 50), 1), 200);
+  const offset = Math.max(Math.trunc(Number(filter.offset) || 0), 0);
   const where: string[] = ['owner_id = ?'];
   const params: any[] = [ownerId];
   if (filter.status) {

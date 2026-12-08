@@ -137,7 +137,7 @@
                 :type="showApiKey ? 'text' : 'password'"
                 class="form-control"
                 v-model="form.apiKey"
-                :placeholder="t('ai.apiKeyPlaceholder')"
+                :placeholder="form.hasApiKey ? t('ai.apiKeyConfigured') : t('ai.apiKeyPlaceholder')"
                 autocomplete="off"
               >
               <button type="button" class="btn btn-outline-secondary" :title="t('context.copy')" @click="copyApiKey">
@@ -262,9 +262,9 @@ const AUTO_MODEL_ID = aiService.AUTO_MODEL_ID;
 const NEW_ID = '__new__';
 
 const aiSettingsModal = ref();
-// 账号隔离后配置只属于本人，服务端也不再下发掩码值，
-// 默认就按原样显示，方便核对与随手复制；需要防肩窥时点眼睛切回密码框
-const showApiKey = ref(true);
+// 服务端只下发掩码（见 aiService.AIProfile.apiKey），输入框里本来就没有明文，
+// 所以默认按密码框显示：用户新输入的 Key 不该直接摊在屏幕上
+const showApiKey = ref(false);
 const testing = ref(false);
 const saving = ref(false);
 const loading = ref(false);
@@ -287,7 +287,10 @@ interface AIProfileForm {
   label: string;
   enabled: boolean;
   provider: string;
+  /** 输入框里的值；留空 = 沿用库里那把（服务端下发的是掩码，不能回填） */
   apiKey: string;
+  /** 库里是否已配置 Key；服务端下发，前端只读 */
+  hasApiKey: boolean;
   baseUrl: string;
   model: string;
   maxTokens: number;
@@ -304,6 +307,8 @@ const defaultForm = (): AIProfileForm => ({
   enabled: true,
   provider: 'openai',
   apiKey: '',
+  // 库里已有 Key 时为 true：输入框留空表示「沿用旧值」，不是「没配」
+  hasApiKey: false,
   baseUrl: 'https://api.openai.com/v1',
   model: 'gpt-4o-mini',
   maxTokens: 2000,
@@ -392,7 +397,10 @@ function syncForm() {
     label: p.label,
     enabled: p.enabled,
     provider: p.provider,
-    apiKey: p.apiKey,
+    // 不回填 apiKey：服务端给的是掩码，填进去只会让用户以为「这就是我的 Key」。
+    // 留空 + hasApiKey + placeholder，语义是「已配置，要改就重新输入」
+    apiKey: '',
+    hasApiKey: !!p.hasApiKey,
     baseUrl: p.baseUrl,
     model: p.model,
     maxTokens: p.maxTokens ?? 2000,
@@ -416,11 +424,26 @@ function startCreate() {
 }
 
 async function copyApiKey() {
-  if (!form.apiKey) {
+  // 输入框里有值 = 用户刚输入的新 Key（还没保存），直接复制它
+  if (form.apiKey) {
+    if (await copy(form.apiKey)) toast.success(t('ai.copied'));
+    return;
+  }
+  // 否则要的是库里那把：常态下前端不持有明文，走 reveal 单独取（服务端会写审计）
+  if (!form.id || !form.hasApiKey) {
     toast.warning(t('ai.apiKeyRequired'));
     return;
   }
-  if (await copy(form.apiKey)) toast.success(t('ai.copied'));
+  try {
+    const { apiKey } = await aiService.revealProfileKey(form.id);
+    if (!apiKey) {
+      toast.warning(t('ai.apiKeyRequired'));
+      return;
+    }
+    if (await copy(apiKey)) toast.success(t('ai.copied'));
+  } catch (e: any) {
+    toast.error(e?.message || t('ai.saveFailed'));
+  }
 }
 
 async function saveSettings() {
@@ -428,7 +451,8 @@ async function saveSettings() {
     toast.warning(t('ai.modelRequired'));
     return;
   }
-  if (!form.apiKey) {
+  // 库里已有 Key 时输入框留空是合法的（沿用旧值），只有「新建且没填」才算缺
+  if (!form.apiKey && !form.hasApiKey) {
     toast.warning(t('ai.apiKeyRequired'));
     return;
   }
@@ -438,6 +462,11 @@ async function saveSettings() {
     // 档位来源由服务端判定：带了 costTier 就是手填，不带就是自动识别。
     // 前端不能把自己的 costTierSource 一同提交，否则自动识别会被静默变成手填。
     delete payload.costTierSource;
+    // hasApiKey 是服务端算出来的，回传没有意义
+    delete payload.hasApiKey;
+    // 输入框没动过：整个字段不带，服务端按「未修改」沿用旧值。
+    // 带空串过去服务端也认，但不发更明确 —— 避免以后有人把空串当成「清空 Key」
+    if (!form.apiKey && form.hasApiKey) delete payload.apiKey;
     // 0 是新建时的占位值，不能当成用户选了数字
     if (!tierTouched.value || !form.costTier) delete payload.costTier;
     // 输入框清空时 v-model.number 留下的是空串，语义就是「回到自动」
@@ -480,7 +509,10 @@ async function removeModel() {
 async function testConnection() {
   testing.value = true;
   try {
-    const result = await aiService.testProfile({ ...form });
+    const payload: any = { ...form };
+    // 同 saveSettings：留空表示沿用库里那把，别把空串发上去让服务端拿空 Key 去试
+    if (!form.apiKey && form.hasApiKey) delete payload.apiKey;
+    const result = await aiService.testProfile(payload);
     if (result?.success) {
       toast.success(t('ai.testSuccess'));
     } else {

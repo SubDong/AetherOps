@@ -1,4 +1,4 @@
-import { ConnectionService } from './service/connection.service';
+import { ConnectionService, maskConnectionSecrets } from './service/connection.service';
 import { SSHService, TRANSFER_AUDIT_TOOL } from './service/ssh.service';
 import { AIService } from './service/ai.service';
 import { SkillService } from './service/skill.service';
@@ -19,6 +19,7 @@ import {
 } from './service/server-shell.service';
 import { closeTerminalSockets, countTerminalSockets } from './utils/socket-registry';
 import { openSecretInput } from './utils/transport-crypto';
+import { AI_BUCKET, takeToken } from './utils/rate-limit';
 import { loadConfig } from './utils/config';
 import { initAccounts } from './routes/auth.routes';
 
@@ -183,10 +184,16 @@ export interface AuthContext {
 /** 带 HTTP 状态码的错误：宿主据此回 401/403，而不是把权限问题都报成 500 */
 export class ApiError extends Error {
   statusCode: number;
-  constructor(message: string, statusCode = 500) {
+  /**
+   * 需要前端按机器可读分支处理的错误码（例如口令门禁的 `server_shell_password_*`）。
+   * 只有显式传了才会带出去，不把底层 Node 错误码（如 ENOENT）顺手泄露给浏览器。
+   */
+  code?: string;
+  constructor(message: string, statusCode = 500, code?: string) {
     super(message);
     this.name = 'ApiError';
     this.statusCode = statusCode;
+    if (code) this.code = code;
   }
 }
 
@@ -213,6 +220,7 @@ const EXACT_PERMISSIONS: Record<string, PermissionKey[]> = {
   '/api/ai/updateConfig': ['aiConfig'],
   '/api/ai/testConfig': ['aiConfig'],
   '/api/ai/listProfiles': ['aiConfig'],
+  '/api/ai/revealProfileKey': ['aiConfig'],
   '/api/ai/saveProfile': ['aiConfig'],
   '/api/ai/deleteProfile': ['aiConfig'],
   '/api/ai/testProfile': ['aiConfig'],
@@ -271,6 +279,25 @@ function requireTargetUserId(body: any): string {
  * 在任何「不是本人」的视图里都不能出现，否则代管就变成了凭据泄露。
  */
 const MEMBER_SECRET_FIELDS = ['password', 'privateKey', 'passphrase'];
+
+/** 导出跨度上限：再长就是把整张审计表当下载源用 */
+const AUDIT_EXPORT_MAX_DAYS = 90;
+
+/** 导出日期区间校验：格式、方向、跨度三件事都要过 */
+function assertExportDateRange(start: string, end: string): void {
+  const s = new Date(`${start}T00:00:00Z`);
+  const e = new Date(`${end}T00:00:00Z`);
+  if (Number.isNaN(s.getTime()) || Number.isNaN(e.getTime())) {
+    throw new ApiError('日期格式应为 YYYY-MM-DD', 400);
+  }
+  if (e.getTime() < s.getTime()) {
+    throw new ApiError('结束日期不能早于开始日期', 400);
+  }
+  const days = Math.round((e.getTime() - s.getTime()) / 86400000) + 1;
+  if (days > AUDIT_EXPORT_MAX_DAYS) {
+    throw new ApiError(`导出跨度不能超过 ${AUDIT_EXPORT_MAX_DAYS} 天（当前 ${days} 天）`, 400);
+  }
+}
 
 function stripSecrets(connection: any): any {
   const copy: any = { ...connection };
@@ -347,6 +374,16 @@ export async function handleRoutes(pathname: string, body: any, ctx: AuthContext
   }
   assertPermission(pathname, ctx);
   assertSessionOwner(ctx, body);
+  // AI 接口按账号限流（P2-12）：LLM 调用是本产品最贵的一步，脚本能把额度刷成账单。
+  // WS 的 ai-agent-run 在 server.js / vite 里取同一个桶，两条入口共用一份配额 ——
+  // 否则「REST 走完了额度还能从 WS 接着刷」。配置类接口（getConfig / listProfiles）也在
+  // 前缀内：前端不会高频轮询它们，一起计费反而堵住了「拿便宜接口当跳板」的绕法。
+  if (pathname.startsWith('/api/ai/')) {
+    const verdict = takeToken('ai', ownerId, AI_BUCKET.capacity, AI_BUCKET.refillPerSecond);
+    if (!verdict.allowed) {
+      throw new ApiError(`AI 请求过于频繁，请 ${verdict.retryAfterSeconds} 秒后再试`, 429, 'rate_limited');
+    }
+  }
   try {
     // ========== 系统设置（全局配置；写操作仅管理员） ==========
 
@@ -381,28 +418,29 @@ export async function handleRoutes(pathname: string, body: any, ctx: AuthContext
 
     // ========== 连接管理 ==========
 
-    // 获取所有连接
+    // 获取所有连接（凭据一律换成占位值，不回显）
     if (pathname === '/api/connection/getConnections') {
-      return await connectionService.getAllConnections(ownerId);
+      return (await connectionService.getAllConnections(ownerId)).map(maskConnectionSecrets);
     }
 
     // 获取单个连接
     if (pathname === '/api/connection/getConnection') {
       const { id } = body;
       if (!id) throw Error('Missing parameter: id');
-      return await connectionService.getConnectionById(ownerId, id);
+      const conn = await connectionService.getConnectionById(ownerId, id);
+      return conn ? maskConnectionSecrets(conn) : null;
     }
 
     // 添加连接
     if (pathname === '/api/connection/addConnection') {
-      return await connectionService.addConnection(ownerId, body);
+      return maskConnectionSecrets(await connectionService.addConnection(ownerId, body));
     }
 
     // 更新连接
     if (pathname === '/api/connection/updateConnection') {
       const { id, ...updates } = body;
       if (!id) throw Error('Missing parameter: id');
-      return await connectionService.updateConnection(ownerId, id, updates);
+      return maskConnectionSecrets(await connectionService.updateConnection(ownerId, id, updates));
     }
 
     // 删除连接
@@ -413,9 +451,22 @@ export async function handleRoutes(pathname: string, body: any, ctx: AuthContext
       return true;
     }
 
-    // 测试连接（只拨号，不读库，所以不需要 owner）
+    // 测试连接（只拨号，不读库，所以不需要 owner 做归属校验，但要留下「谁探测了哪里」）
     if (pathname === '/api/connection/testConnection') {
-      return await connectionService.testConnection(body);
+      const startedAt = Date.now();
+      const ok = await connectionService.testConnection(ownerId, body);
+      void auditService.log(ownerId, {
+        sessionId: '',
+        sessionName: '',
+        connectionId: typeof body?.id === 'string' ? body.id : '',
+        userMessage: '连接测试',
+        tool: 'connection-test',
+        command: `${body?.username || ''}@${body?.host || ''}:${body?.port || 22}`,
+        result: ok ? '连接成功' : '连接失败',
+        duration: Date.now() - startedAt,
+        status: ok ? 'success' : 'error',
+      });
+      return ok;
     }
 
     // ========== 终端管理（REST 部分，WebSocket 在 server.js 处理） ==========
@@ -464,9 +515,16 @@ export async function handleRoutes(pathname: string, body: any, ctx: AuthContext
 
     // ========== AI 配置（多套模型） ==========
 
-    // 列出全部模型配置
+    // 列出全部模型配置（apiKey 是掩码，见 aiService.listProfiles）
     if (pathname === '/api/ai/listProfiles') {
       return await aiService.listProfiles(ownerId);
+    }
+
+    // 取某一套配置的明文 Key（复制 / 核对用）；会写审计
+    if (pathname === '/api/ai/revealProfileKey') {
+      const { id } = body;
+      if (!id) throw Error('Missing parameter: id');
+      return await aiService.revealProfileKey(ownerId, String(id));
     }
 
     // 新增或保存一套模型配置（无 id 即新增）
@@ -678,9 +736,10 @@ export async function handleRoutes(pathname: string, body: any, ctx: AuthContext
 
     // 导出审计日志
     if (pathname === '/api/audit/export') {
-      const { startDate, endDate, format } = body;
+      const { startDate, endDate, format, offset } = body;
       if (!startDate || !endDate) throw Error('Missing parameters: startDate, endDate');
-      return await auditService.exportLogs(ownerId, startDate, endDate, format || 'json');
+      assertExportDateRange(startDate, endDate);
+      return await auditService.exportLogs(ownerId, startDate, endDate, format || 'json', Number(offset) || 0);
     }
 
     // 获取可用审计日期列表
@@ -711,10 +770,27 @@ export async function handleRoutes(pathname: string, body: any, ctx: AuthContext
     // ========== 日志监控 ==========
 
     // 启动日志监控
+    //
+    // 本机监控（connectionId 为空 / local / __local__）读的是服务端主机上的文件，
+    // 与开一个默认服务器 Shell 是同一级权限，所以必须带口令；口令只以密文传输。
     if (pathname === '/api/monitor/start') {
-      const { sessionId, connectionId, logPath, pattern } = body;
+      const { sessionId, connectionId, logPath, pattern, serverShellPassword } = body;
       if (!sessionId || !logPath) throw Error('Missing parameters: sessionId, logPath');
-      return await monitorService.startMonitor(ownerId, sessionId, connectionId || '', logPath, pattern);
+      try {
+        return await monitorService.startMonitor(
+          ownerId,
+          sessionId,
+          connectionId || '',
+          logPath,
+          pattern,
+          { serverShellPassword },
+        );
+      } catch (e: any) {
+        // 口令门禁失败要带 code 回前端：前端据此决定「弹口令框重试」还是「提示去找管理员」。
+        // 路径 / 规则不合法是参数问题，报 400 而不是 500。
+        if (typeof e?.code === 'string') throw new ApiError(e.message, 403, e.code);
+        throw new ApiError(e?.message || '启动日志监控失败', 400);
+      }
     }
 
     // 停止日志监控

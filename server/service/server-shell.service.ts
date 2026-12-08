@@ -12,6 +12,7 @@
  */
 import { hashPassword, validatePassword, verifyPassword } from './auth.service';
 import { deleteConfigValue, getConfigRow, saveConfigValue } from '../db/repositories/system-config.repo';
+import { openSecretInput } from '../utils/transport-crypto';
 
 /** sys_config 里的键名 */
 export const SERVER_SHELL_PASSWORD_KEY = 'server_shell_password';
@@ -69,4 +70,38 @@ export async function verifyServerShellPassword(input: string): Promise<ServerSh
   if (!row || row.value === '') return 'not_set';
   if (!input) return 'required';
   return (await verifyPassword(input, row.value)) ? 'ok' : 'required';
+}
+
+/**
+ * 口令门禁的统一实现：任何会在服务端主机上起进程 / 读文件的入口都必须先过这一道。
+ *
+ * 目前有三个入口：虚拟连接 `__local__`、库里历史遗留的 `type='local'` 行、以及本地日志监控。
+ * 三者互相都是绕过路径 —— 只要有一个漏了门禁，另外两个的口令就形同虚设。
+ * 所以判定与错误码只在这里写一份，调用方只提供「失败时提示用户在做什么」。
+ *
+ * 校验必须发生在任何进程创建 / 路径探测之前：先给口令再碰主机，不能反过来。
+ * 口令在链路上是密文（前端 src/utils/transport-crypto.ts），先解开再比对。
+ *
+ * @param sealed 链路上加密后的口令；缺省视为「没填」
+ * @param action 失败提示里的动作描述，例如「打开」「监控本机日志」
+ * @throws 带 `code` 的 Error：`cipher_*`（传输不合规）/ `server_shell_password_required` / `server_shell_password_not_set`
+ */
+export async function assertServerShellPassword(sealed: unknown, action = '打开'): Promise<void> {
+  let plain = '';
+  try {
+    plain = openSecretInput(sealed, 'serverShellPassword');
+  } catch (e: any) {
+    const err: any = new Error(e?.message || '口令必须以密文传输');
+    err.code = e?.code || 'cipher_invalid';
+    throw err;
+  }
+  const verdict = await verifyServerShellPassword(plain);
+  if (verdict === 'ok') return;
+  const err: any = new Error(
+    verdict === 'not_set'
+      ? `管理员尚未设置「默认服务器 Shell」口令，请在账号管理中设置后再${action}`
+      : '「默认服务器 Shell」口令不正确',
+  );
+  err.code = verdict === 'not_set' ? SERVER_SHELL_ERROR.NOT_SET : SERVER_SHELL_ERROR.REQUIRED;
+  throw err;
 }

@@ -722,7 +722,9 @@ const showSkillsPanel = ref(false);
 // 模型配置与对话列表
 const AUTO_MODEL_ID = aiService.AUTO_MODEL_ID;
 const profiles = ref<aiService.AIProfile[]>([]);
-const usableProfiles = computed(() => profiles.value.filter(p => p.enabled && p.apiKey));
+// 服务端下发的是掩码（P2-17），而掩码也是非空串 —— 判断「配没配 Key」必须看 hasApiKey，
+// 否则一把已被抹掉的 Key 会被当成可用配置。?? !!p.apiKey 兜住旧后端：它不下发 hasApiKey。
+const usableProfiles = computed(() => profiles.value.filter(p => p.enabled && (p.hasApiKey ?? !!p.apiKey)));
 const selectedModelId = ref<string>(AUTO_MODEL_ID);
 const showChatPanel = ref(false);
 /** 成本面板：与对话列表占同一个浮层位置，所以两者互斥 */
@@ -2035,7 +2037,7 @@ function onKeydownHideCtx(e: KeyboardEvent) {
 }
 
 /** 代码块操作按钮点击（事件委托：v-html 内容无法直接绑定事件） */
-function handleMessagesClick(e: MouseEvent) {
+async function handleMessagesClick(e: MouseEvent) {
   const target = e.target as HTMLElement;
   const btn = target.closest?.('.code-action-btn') as HTMLElement | null;
   if (!btn) return;
@@ -2048,6 +2050,10 @@ function handleMessagesClick(e: MouseEvent) {
   } else if (action === 'insert') {
     emit('terminal-command', { command, execute: false });
   } else if (action === 'run') {
+    // 「运行」= 在真实终端里立刻回车执行。AI 的回复可能混进被污染的内容，
+    // 一次误点就是一条任意命令，所以必须让人看到完整命令并明确点头。
+    const ok = await modal.confirm(t('ai.confirmRunCommand', { command }), { title: t('ai.confirmRunTitle') });
+    if (!ok) return;
     emit('terminal-command', { command, execute: true });
   }
 }
@@ -2100,15 +2106,29 @@ function getToolDisplayCmd(step: AgentStep): string {
   return step.tool || 'unknown';
 }
 
-// Markdown 渲染
+/**
+ * Markdown 渲染。
+ *
+ * 顺序是安全边界，不能调换：AI 会把终端输出、远端文件、日志内容读进回复，
+ * 这些内容可能被攻击者控制。旧实现只转义代码块内部，正文里的裸 HTML 原样进 v-html，
+ * 于是一段 `<button class="code-action-btn" data-action="run">` 就能在用户终端里执行任意命令。
+ *
+ * 现在：抠出代码块 → 正文整体转义 → markdown 变换 → 过白名单 → 最后才注入渲染器自己的按钮。
+ * 输入里伪造的按钮在「整体转义」和「白名单」两道都被剥掉。
+ */
 function renderMarkdown(text: string): string {
   if (typeof text !== 'string') return String(text ?? '');
   if (!text) return '';
+
+  // 占位符要能原样穿过 escapeHtml 与 DOMParser（\x00 会被 HTML 解析器换成 U+FFFD），
+  // 随机后缀让输入无法预测出标记去顶替某个代码块
+  const token = `AOCB${Math.random().toString(36).slice(2, 10)}`;
 
   // 先提取代码块，防止内部内容被误处理
   const codeBlocks: string[] = [];
   let html = text.replace(/```(\w*)\n([\s\S]*?)```/g, (_, lang, code) => {
     const idx = codeBlocks.length;
+    const safeLang = escapeHtml(String(lang || ''));
     codeBlocks.push(
       `<pre class="code-block">` +
       `<span class="code-actions">` +
@@ -2116,11 +2136,14 @@ function renderMarkdown(text: string): string {
       `<button class="code-action-btn" data-action="insert" title="${t('ai.insertToTerminal')}" aria-label="${t('ai.insertToTerminal')}"><i class="bi bi-terminal"></i></button>` +
       `<button class="code-action-btn" data-action="copy" title="${t('ai.copyCode')}" aria-label="${t('ai.copyCode')}"><i class="bi bi-copy"></i></button>` +
       `</span>` +
-      `<code class="language-${lang}">${escapeHtml(code.trim())}</code>` +
+      `<code class="language-${safeLang}">${escapeHtml(String(code).trim())}</code>` +
       `</pre>`
     );
-    return `\x00CODEBLOCK${idx}\x00`;
+    return `${token}${idx}@@`;
   });
+
+  // 正文整体转义：此后字符串里只有「已转义的用户内容」与「我们自己生成的标签」
+  html = escapeHtml(html);
 
   // 处理表格
   html = html.replace(/((?:^|\n)\|.+\|(?:\n\|.+\|)+)/g, (tableBlock) => {
@@ -2170,10 +2193,13 @@ function renderMarkdown(text: string): string {
   // 换行
   html = html.replace(/\n/g, '<br>');
 
-  // 恢复代码块
-  html = html.replace(/\x00CODEBLOCK(\d+)\x00/g, (_, idx) => codeBlocks[parseInt(idx)]);
+  // 先过白名单，再放回代码块：输入里伪造的按钮 / data-action 活不到这一步
+  html = sanitizeHtml(html);
 
-  return sanitizeHtml(html);
+  // 恢复代码块（内容已转义，按钮是渲染器自己拼的常量，不经过白名单）
+  html = html.replace(new RegExp(`${token}(\\d+)@@`, 'g'), (_, idx) => codeBlocks[Number(idx)] || '');
+
+  return html;
 }
 
 function scrollToBottom() {

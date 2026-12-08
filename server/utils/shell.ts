@@ -81,36 +81,123 @@ const CONFIRM_RULES: RiskRule[] = [
   { code: 'git-rewind', pattern: /(?:^|[;&|(]\s*)git\s+(?:reset\s+--hard|clean\s+-[a-z]*f)/i },
 ];
 
-export function assessDangerousCommand(command: string): CommandRisk {
-  const trimmed = String(command || '').trim();
-  if (!trimmed) return { safe: false, level: 'blocked', code: 'empty', reason: 'Empty command' };
+/**
+ * 间接执行：闸门看不进引号 / 脚本 / 解释器内部，所以这类命令一律要人点确认。
+ *
+ * 放 confirm 档而不是 blocked：这些写法本身是正常运维动作（`bash -c "..."` 很常见），
+ * 需要的是「让人看一眼」而不是「禁止」。真正危险的内容由 BLOCKED_RULES 在
+ * splitSegments 拆出来的片段上判定 —— 拆段之后 `bash -c "rm -rf /"` 的引号内容
+ * 会被当成独立片段，直接命中 rm-root。
+ */
+const INDIRECT_RULES: RiskRule[] = [
+  { code: 'shell-c', pattern: /(?:^|[;&|(]\s*)(?:ba|z|k|da)?sh\s+(?:-\w+\s+)*-c\b/i },
+  { code: 'eval', pattern: /(?:^|[;&|(]\s*)eval\s/i },
+  { code: 'source', pattern: /(?:^|[;&|(]\s*)(?:source|\.)\s+[/~$]/i },
+  { code: 'interp-c', pattern: /(?:^|[;&|(]\s*)(?:python3?|perl|ruby|node|php)\s+(?:-\w+\s+)*-(?:c|e)\b/i },
+  { code: 'decode-exec', pattern: /(?:^|[;&|(]\s*)base64\s+(?:-\w+\s+)*(?:-d|--decode)/i },
+  { code: 'script-exec', pattern: /(?:^|[;&|(]\s*)(?:(?:ba|z|k|da)?sh|python3?|perl|ruby|node|pwsh|powershell)(?:\s+-\S+)*\s+\S*\.(?:sh|bash|ps1|py|pl|rb|js)\b/i },
+  { code: 'script-write', pattern: /(?:>|>>)\s*\S*\.(?:sh|bash|ps1|py|pl|rb|js)\b/i },
+];
 
-  // 行接续折平，再把 sudo 剥掉：否则每条规则都要写一份 sudo 变体，早晚漏一条
-  const normalized = trimmed
+/** 逐段判定时用的完整 confirm 规则集 */
+const CONFIRM_ALL_RULES: RiskRule[] = [...CONFIRM_RULES, ...INDIRECT_RULES];
+
+/**
+ * 单条命令超过这个长度就不再逐段判定。
+ *
+ * 逐段判定是 O(段数 × 规则数)，超长命令既是 DoS 面，也是「把危险片段藏到第 N 段之后」
+ * 的绕过面。正常运维命令不会到这个量级，直接硬拦比留个确认入口更安全。
+ */
+const MAX_ASSESS_LENGTH = 100_000;
+
+/**
+ * 把一条命令拆成「可独立执行」的片段，逐段送规则判定。
+ *
+ * 为什么必须拆：BLOCKED_RULES / CONFIRM_RULES 的锚点都是 `(?:^|[;&|(]\s*)`，
+ * 也就是只对「字符串开头」或「; & | ( 之后」的命令生效；而归一化会把 \s+ 折叠成空格、
+ * 正则也没有 m 标志 —— 于是换行后的命令一律逃过判定。实测 `echo ok\nrm -rf /`
+ * 会被判成 safe 并直接执行。
+ *
+ * 拆法：
+ * 1. 引号里的内容单独成段 —— `bash -c "rm -rf /"` 的引号里藏的是另一条命令；
+ * 2. 按 shell 分隔符切分 —— 换行、;、&&、||、|、&、$(、反引号。
+ *
+ * 代价：会误伤 `echo "rm -rf /"` 这类只是把危险字符串打印出来的命令。这是有意的取舍：
+ * 闸门宁可多拦一次 echo，也不能放过 bash -c 里的 rm -rf /。
+ */
+function splitSegments(command: string): string[] {
+  const segments: string[] = [];
+  const push = (value: string | undefined) => {
+    const trimmed = (value || '').trim();
+    if (trimmed) segments.push(trimmed);
+  };
+
+  const quoted = /"([^"]*)"|'([^']*)'/g;
+  let match: RegExpExecArray | null;
+  while ((match = quoted.exec(command)) !== null) {
+    push(match[1] ?? match[2]);
+  }
+
+  for (const part of command.split(/\r?\n|;|&&|\|\||\||&|\$\(|`/)) {
+    push(part);
+  }
+
+  return segments;
+}
+
+/** 折叠行接续、压掉多余空白、剥掉 sudo —— 每一段都要单独做一遍 */
+function normalizeSegment(value: string): string {
+  return value
     .replace(/\\\n/g, ' ')
     .replace(/\s+/g, ' ')
     .replace(/(^|[;&|(]\s*)sudo\s+/gi, '$1');
+}
 
-  for (const rule of BLOCKED_RULES) {
-    if (rule.pattern.test(normalized)) {
-      return {
-        safe: false,
-        level: 'blocked',
-        code: rule.code,
-        reason: 'BLOCKED: high-risk destructive command requires manual execution',
-      };
+export function assessDangerousCommand(command: string): CommandRisk {
+  const trimmed = String(command || '').trim();
+  if (!trimmed) return { safe: false, level: 'blocked', code: 'empty', reason: 'Empty command' };
+  if (trimmed.length > MAX_ASSESS_LENGTH) {
+    return {
+      safe: false,
+      level: 'blocked',
+      code: 'command-too-long',
+      reason: 'BLOCKED: command is too long to be screened safely',
+    };
+  }
+
+  // 逐段判定（原因见 splitSegments）。整条也判一遍：pipe-to-shell / write-device
+  // 这类规则跨分隔符，拆开反而匹配不到。
+  let confirmHit: RiskRule | undefined;
+  for (const candidate of [trimmed, ...splitSegments(trimmed)]) {
+    const normalized = normalizeSegment(candidate);
+
+    for (const rule of BLOCKED_RULES) {
+      if (rule.pattern.test(normalized)) {
+        return {
+          safe: false,
+          level: 'blocked',
+          code: rule.code,
+          reason: 'BLOCKED: high-risk destructive command requires manual execution',
+        };
+      }
+    }
+
+    if (confirmHit) continue;
+    for (const rule of CONFIRM_ALL_RULES) {
+      if (rule.pattern.test(normalized)) {
+        confirmHit = rule;
+        break;
+      }
     }
   }
 
-  for (const rule of CONFIRM_RULES) {
-    if (rule.pattern.test(normalized)) {
-      return {
-        safe: true,
-        level: 'confirm',
-        code: rule.code,
-        reason: 'CONFIRM: this command needs a human confirmation before it runs',
-      };
-    }
+  if (confirmHit) {
+    return {
+      safe: true,
+      level: 'confirm',
+      code: confirmHit.code,
+      reason: 'CONFIRM: this command needs a human confirmation before it runs',
+    };
   }
 
   return { safe: true, level: 'safe' };

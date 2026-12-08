@@ -5,6 +5,25 @@ import * as os from 'os';
 import * as path from 'path';
 import { ConnectionService } from './connection.service';
 import { ConnectionEntity } from '../model/connection.entity';
+import { assertServerShellPassword } from './server-shell.service';
+
+/** 用户自定义匹配规则的长度上限：正则越长，回溯空间越大 */
+const MAX_PATTERN_LENGTH = 200;
+
+/** 参与正则匹配的单行长度上限：超长行截断后再测，把最坏情况的输入规模钉死 */
+const MAX_MATCH_LINE_LENGTH = 2000;
+
+/** 未指定规则时的默认规则（与旧行为一致） */
+const DEFAULT_PATTERN = '(ERROR|FATAL|CRITICAL|Exception|Traceback|panic|FAIL)';
+
+/**
+ * 灾难性回溯的两种典型写法，命中即拒：
+ *   - 量词套量词：`(a+)+` / `(\w+\s*)*` / `(a+){2,}`
+ *   - 量词套在含分支的组上：`(a|a)+` / `(x|xy)+`
+ * 这两种在单行日志上就能把事件循环钉死，截断行长也救不回来。
+ */
+const NESTED_QUANTIFIER_RE = /\([^()]*[+*][^()]*\)\s*(?:[+*?]|\{\d)/;
+const QUANTIFIED_ALTERNATION_RE = /\([^()]*\|[^()]*\)\s*(?:[+*]|\{\d)/;
 
 /**
  * 监控会话
@@ -17,6 +36,8 @@ interface MonitorSession {
   connectionId: string;
   logPath: string;
   pattern: string;
+  /** 启动时编译好的规则：不再每批数据重新 new RegExp */
+  regex: RegExp;
   // SSH 模式
   sshClient?: Client;
   sshStream?: ClientChannel;
@@ -114,10 +135,31 @@ export class MonitorService {
 
   /**
    * 启动日志监控
+   *
+   * isLocal 一律先过「默认服务器 Shell」口令门禁：本地 tail 读的是服务端主机上的文件，
+   * 与开一个本地 shell 是同一级权限。不设门禁的话，只有 monitor 权限位的人就能绕过
+   * P0-1 那道口令直接读主机上任意可读的文件。
+   *
+   * `__local__` 以前不在 isLocal 里，会被当成远程连接去拨号然后必然失败 ——
+   * 把它归到本地的同一道门禁下，顺带修好了「默认服务器 Shell 监控不了日志」。
    */
-  async startMonitor(ownerId: string, sessionId: string, connectionId: string, logPath: string, pattern?: string): Promise<{ monitorId: string }> {
-    const isLocal = connectionId === 'local' || connectionId === '';
+  async startMonitor(
+    ownerId: string,
+    sessionId: string,
+    connectionId: string,
+    logPath: string,
+    pattern?: string,
+    options?: { serverShellPassword?: string },
+  ): Promise<{ monitorId: string }> {
+    const isLocal = !connectionId || connectionId === 'local' || connectionId === '__local__';
+    // 门禁必须在任何路径探测与进程创建之前：先给口令再碰主机。
+    // 放在 validateLogPath 前面，是为了不让没过口令的人拿报错去探测主机上有哪些文件。
+    if (isLocal) await assertServerShellPassword(options?.serverShellPassword, '监控本机日志');
+
     const safeLogPath = this.validateLogPath(logPath, isLocal);
+    const safePattern = String(pattern || '').trim() || DEFAULT_PATTERN;
+    // 正则只在这里编译一次：写错就立刻报错，而不是每批数据都静默吞掉
+    const regex = this.compilePattern(safePattern);
 
     // 检查是否已有监控
     for (const [id, m] of this.monitors) {
@@ -133,13 +175,17 @@ export class MonitorService {
       sessionId,
       connectionId,
       logPath: safeLogPath,
-      pattern: pattern || '(ERROR|FATAL|CRITICAL|Exception|Traceback|panic|FAIL)',
+      pattern: safePattern,
+      regex,
       lineBuffer: [],
       alertBuffer: [],
       lastAnalyzedAt: Date.now(),
       lineCount: 0,
-      running: false,
+      // 先置 running 再起进程：handleMonitorData 首行会丢弃 running=false 的数据，
+      // 而 tail 的第一批输出往往在 await 返回之前就到了（原来这批首帧被整段丢掉）。
+      running: true,
     };
+    this.monitors.set(monitorId, monitor);
 
     try {
       // 判断连接类型
@@ -148,23 +194,65 @@ export class MonitorService {
       } else {
         await this.startSSHTail(monitor);
       }
-      monitor.running = true;
-      this.monitors.set(monitorId, monitor);
-
-      this.emitEvent(sessionId, {
-        type: 'monitor-started',
-        monitorId,
-      });
-
-      return { monitorId };
     } catch (e: any) {
+      // 启动失败要把自己从注册表里摘干净，否则会留下一个永远 running 的僵尸监控
+      this.teardownMonitor(monitor);
       this.emitEvent(sessionId, {
         type: 'monitor-error',
         monitorId,
-        error: e.message || 'Failed to start monitor',
+        error: e?.message || 'Failed to start monitor',
       });
       throw e;
     }
+
+    this.emitEvent(sessionId, {
+      type: 'monitor-started',
+      monitorId,
+    });
+
+    return { monitorId };
+  }
+
+  /**
+   * 编译用户自定义的匹配规则。
+   *
+   * 规则来自前端，喂给 RegExp 就等于把「正则引擎的复杂度」交给用户控制：
+   * 灾难性回溯在单行日志上就能把整个事件循环钉死（所有终端一起卡住）。
+   * 这里做三件事：长度上限、拒绝指数级回溯的两种典型写法、编译一次存起来。
+   *
+   * 彻底的做法是换 re2（保证线性时间），但它要带原生依赖，
+   * 与 node-pty / ssh2 这些已有原生模块的构建链叠加风险，先不引入。
+   */
+  private compilePattern(pattern: string): RegExp {
+    if (pattern.length > MAX_PATTERN_LENGTH) {
+      throw new Error(`匹配规则过长（上限 ${MAX_PATTERN_LENGTH} 字符）`);
+    }
+    if (/\\[1-9]/.test(pattern)) {
+      throw new Error('匹配规则不支持反向引用（\\1 ~ \\9）');
+    }
+    if (NESTED_QUANTIFIER_RE.test(pattern) || QUANTIFIED_ALTERNATION_RE.test(pattern)) {
+      throw new Error('匹配规则包含嵌套量词（如 (a+)+ 、(a|a)+），会引发灾难性回溯');
+    }
+    try {
+      return new RegExp(pattern, 'i');
+    } catch (e: any) {
+      throw new Error(`匹配规则不是合法正则：${e?.message || ''}`);
+    }
+  }
+
+  /**
+   * 收尾：置 running=false、关掉进程/连接、从注册表摘掉。
+   * 启动失败与主动停止共用一套，避免两边清理逻辑各漏一半。
+   */
+  private teardownMonitor(monitor: MonitorSession): void {
+    monitor.running = false;
+    try { monitor.sshStream?.close(); } catch { /* ignore cleanup errors */ }
+    try { monitor.sshClient?.end(); } catch { /* ignore cleanup errors */ }
+    try { monitor.childProcess?.kill(); } catch { /* ignore cleanup errors */ }
+    monitor.sshStream = undefined;
+    monitor.sshClient = undefined;
+    monitor.childProcess = undefined;
+    this.monitors.delete(monitor.id);
   }
 
   /**
@@ -176,28 +264,13 @@ export class MonitorService {
     const monitor = this.monitors.get(monitorId);
     if (!monitor || monitor.ownerId !== ownerId) return false;
 
-    monitor.running = false;
-    try {
-      if (monitor.sshStream) {
-        monitor.sshStream.close();
-        monitor.sshStream = undefined;
-      }
-      if (monitor.sshClient) {
-        monitor.sshClient.end();
-        monitor.sshClient = undefined;
-      }
-      if (monitor.childProcess) {
-        monitor.childProcess.kill();
-        monitor.childProcess = undefined;
-      }
-    } catch { /* ignore cleanup errors */ }
+    this.teardownMonitor(monitor);
 
     this.emitEvent(monitor.sessionId, {
       type: 'monitor-stopped',
       monitorId,
     });
 
-    this.monitors.delete(monitorId);
     return true;
   }
 
@@ -264,12 +337,22 @@ export class MonitorService {
 
   /**
    * 本地 tail -f
+   *
+   * Windows 上没有 tail：改用 PowerShell 的 `Get-Content -Wait -Tail 0`（语义等价）。
+   * 以前在这里直接 spawn('tail')，Windows 部署下本地监控 100% 失败。
    */
   private async startLocalTail(monitor: MonitorSession): Promise<void> {
     return new Promise((resolve, reject) => {
-      const child = spawn('tail', ['-f', '-n', '0', monitor.logPath], {
-        stdio: ['ignore', 'pipe', 'pipe'],
-      });
+      const child = process.platform === 'win32'
+        ? spawn('powershell.exe', [
+          '-NoProfile',
+          '-NonInteractive',
+          '-Command',
+          `Get-Content -LiteralPath ${this.escapePowerShellArg(monitor.logPath)} -Wait -Tail 0`,
+        ], { stdio: ['ignore', 'pipe', 'pipe'] })
+        : spawn('tail', ['-f', '-n', '0', monitor.logPath], {
+          stdio: ['ignore', 'pipe', 'pipe'],
+        });
 
       if (!child.stdout) {
         reject(new Error('Failed to start tail process'));
@@ -281,8 +364,8 @@ export class MonitorService {
       let stderrBuf = '';
       child.stderr?.on('data', (data: Buffer) => {
         stderrBuf += data.toString();
-        // tail -f 首次可能报 "file not found"，等一下再看
-        if (stderrBuf.includes('No such file') || stderrBuf.includes('cannot open')) {
+        // tail -f 首次可能报 "file not found"，等一下再看；PowerShell 的措辞不同，一并认
+        if (/No such file|cannot open|Cannot find path|does not exist/i.test(stderrBuf)) {
           reject(new Error(`Log file not found: ${monitor.logPath}`));
         }
       });
@@ -302,19 +385,20 @@ export class MonitorService {
       });
 
       child.on('close', (code) => {
-        if (monitor.running) {
-          monitor.running = false;
-          this.emitEvent(monitor.sessionId, {
-            type: 'monitor-stopped',
-            monitorId: monitor.id,
-          });
-          this.monitors.delete(monitor.id);
-        }
+        if (!monitor.running) return;
+        console.log(`[Monitor] 本地 tail 退出（code=${code}）: ${monitor.logPath}`);
+        this.teardownMonitor(monitor);
+        this.emitEvent(monitor.sessionId, {
+          type: 'monitor-stopped',
+          monitorId: monitor.id,
+        });
       });
 
       // 短暂等待确认进程启动成功
+      // 必须连 pid 一起看：spawn 失败（如 Windows 上没有 powershell.exe）时 exitCode 一直是 null，
+      // 只判 exitCode 会把「根本没起来」当成启动成功，留下一个永远不产数据的僵尸监控
       setTimeout(() => {
-        if (child.exitCode === null) resolve();
+        if (child.exitCode === null && child.pid) resolve();
         else reject(new Error(stderrBuf || 'tail process exited'));
       }, 500);
     });
@@ -333,39 +417,69 @@ export class MonitorService {
       monitor.sshClient = client;
 
       client.on('ready', () => {
-        client.exec(`tail -f -n 0 ${this.escapeShellArg(monitor.logPath)}`, (err, stream) => {
+        const startTail = () => {
+          client.exec(`tail -f -n 0 ${this.escapeShellArg(monitor.logPath)}`, (err, stream) => {
+            if (err) {
+              client.end();
+              reject(err);
+              return;
+            }
+
+            monitor.sshStream = stream as ClientChannel;
+
+            (stream as ClientChannel).on('data', (data: Buffer) => {
+              this.handleMonitorData(monitor, data.toString());
+            });
+
+            (stream as ClientChannel).stderr.on('data', (data: Buffer) => {
+              const msg = data.toString();
+              if (msg.includes('No such file') || msg.includes('cannot open')) {
+                reject(new Error(`Log file not found: ${monitor.logPath}`));
+              }
+            });
+
+            (stream as ClientChannel).on('close', () => {
+              if (monitor.running) {
+                this.teardownMonitor(monitor);
+                this.emitEvent(monitor.sessionId, {
+                  type: 'monitor-stopped',
+                  monitorId: monitor.id,
+                });
+              }
+              client.end();
+            });
+
+            resolve();
+          });
+        };
+
+        // 先解析真实路径再判黑名单：远程模式只做 normalize，一个指向 /etc/shadow 的软链
+        // 就能绕过 isSensitiveLogPath（本地那边有 realpathSync，远程以前没有）。
+        // 拿不到输出（没有 readlink / 权限不足）时记一条 warning 后按原路径继续，
+        // 否则「没装 coreutils 的机器」会直接变成不可用。
+        client.exec(`readlink -f -- ${this.escapeShellArg(monitor.logPath)}`, (err, stream) => {
           if (err) {
-            client.end();
-            reject(err);
+            console.warn(`[Monitor] 远端 readlink 不可用，按原路径继续: ${monitor.logPath}`);
+            startTail();
             return;
           }
-
-          monitor.sshStream = stream as ClientChannel;
-
-          (stream as ClientChannel).on('data', (data: Buffer) => {
-            this.handleMonitorData(monitor, data.toString());
-          });
-
-          (stream as ClientChannel).stderr.on('data', (data: Buffer) => {
-            const msg = data.toString();
-            if (msg.includes('No such file') || msg.includes('cannot open')) {
-              reject(new Error(`Log file not found: ${monitor.logPath}`));
-            }
-          });
-
+          let out = '';
+          (stream as ClientChannel).on('data', (data: Buffer) => { out += data.toString(); });
+          (stream as ClientChannel).stderr.on('data', () => { /* 只关心 stdout */ });
           (stream as ClientChannel).on('close', () => {
-            if (monitor.running) {
-              monitor.running = false;
-              this.emitEvent(monitor.sessionId, {
-                type: 'monitor-stopped',
-                monitorId: monitor.id,
-              });
-              this.monitors.delete(monitor.id);
+            const real = out.trim();
+            if (!real || !real.startsWith('/')) {
+              console.warn(`[Monitor] 远端 readlink 无有效输出，按原路径继续: ${monitor.logPath}`);
+              startTail();
+              return;
             }
-            client.end();
+            if (this.isSensitiveLogPath(real)) {
+              client.end();
+              reject(new Error(`Access to this log path is not allowed（真实路径 ${real}）`));
+              return;
+            }
+            startTail();
           });
-
-          resolve();
         });
       });
 
@@ -428,47 +542,47 @@ export class MonitorService {
       monitor.lineBuffer = monitor.lineBuffer.slice(-1000);
     }
 
-    // 检测匹配模式的行
-    try {
-      const regex = new RegExp(monitor.pattern, 'i');
-      for (const line of lines) {
-        if (regex.test(line)) {
-          const level = this.detectLevel(line);
-          const alert: MonitorAlert = {
-            id: `alert_${Date.now()}_${Math.random().toString(36).substring(2, 6)}`,
-            timestamp: Date.now(),
-            monitorId: monitor.id,
-            level,
-            message: line.substring(0, 500),
-            lines: [line],
-          };
-          monitor.alertBuffer.push(alert);
-          // 限制告警缓冲区
-          if (monitor.alertBuffer.length > 200) {
-            monitor.alertBuffer = monitor.alertBuffer.slice(-200);
-          }
-          // 下沉：实时面板用内存缓冲，历史与投递用 alerts 表（P5）
-          if (this.alertSink) {
-            try {
-              this.alertSink({
-                ownerId: monitor.ownerId,
-                connectionId: monitor.connectionId,
-                monitorId: monitor.id,
-                rule: monitor.pattern,
-                level,
-                line,
-                at: alert.timestamp,
-              });
-            } catch { /* 下沉失败不能打断 tail */ }
-          }
-          this.emitEvent(monitor.sessionId, {
-            type: 'monitor-alert',
-            monitorId: monitor.id,
-            alert,
-          });
-        }
+    // 检测匹配模式的行（规则在启动时已编译好，这里不再 new RegExp）
+    const regex = monitor.regex;
+    for (const line of lines) {
+      // 超长行截断后再测：把最坏情况的输入规模钉在 MAX_MATCH_LINE_LENGTH
+      const candidate = line.length > MAX_MATCH_LINE_LENGTH ? line.slice(0, MAX_MATCH_LINE_LENGTH) : line;
+      if (!regex.test(candidate)) continue;
+
+      const level = this.detectLevel(line);
+      const alert: MonitorAlert = {
+        id: `alert_${Date.now()}_${Math.random().toString(36).substring(2, 6)}`,
+        timestamp: Date.now(),
+        monitorId: monitor.id,
+        level,
+        message: line.substring(0, 500),
+        lines: [line],
+      };
+      monitor.alertBuffer.push(alert);
+      // 限制告警缓冲区
+      if (monitor.alertBuffer.length > 200) {
+        monitor.alertBuffer = monitor.alertBuffer.slice(-200);
       }
-    } catch { /* regex error, ignore */ }
+      // 下沉：实时面板用内存缓冲，历史与投递用 alerts 表（P5）
+      if (this.alertSink) {
+        try {
+          this.alertSink({
+            ownerId: monitor.ownerId,
+            connectionId: monitor.connectionId,
+            monitorId: monitor.id,
+            rule: monitor.pattern,
+            level,
+            line,
+            at: alert.timestamp,
+          });
+        } catch { /* 下沉失败不能打断 tail */ }
+      }
+      this.emitEvent(monitor.sessionId, {
+        type: 'monitor-alert',
+        monitorId: monitor.id,
+        alert,
+      });
+    }
 
     // 推送新行事件（限制每次最多 50 行）
     const pushLines = lines.slice(0, 50);
@@ -589,6 +703,14 @@ export class MonitorService {
    */
   private escapeShellArg(arg: string): string {
     return `'${arg.replace(/'/g, "'\\''")}'`;
+  }
+
+  /**
+   * PowerShell 单引号字符串：内部的单引号写成两个。
+   * 与 escapeShellArg 分开，是因为两套 shell 的转义规则不通用。
+   */
+  private escapePowerShellArg(arg: string): string {
+    return `'${arg.replace(/'/g, "''")}'`;
   }
 
   /**

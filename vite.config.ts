@@ -34,6 +34,8 @@ import { probeRedis } from './server/db/redis';
 import { describeStorage, resolveStorageMode } from './server/utils/config';
 import { PUBLIC_PATHS, handleAccountRoutes } from './server/routes/auth.routes';
 import { extractBearerToken, isAllowedOrigin, normalizeUploadName, maxUploadBytes } from './server/utils/security';
+import { AI_BUCKET, UPLOAD_BUCKET, takeToken } from './server/utils/rate-limit';
+import { securityHeaders } from './server/utils/csp';
 import { registerTerminalSocket, unregisterTerminalSocket } from './server/utils/socket-registry';
 
 const urlPrefix = process.env.PREFIX ? `/${process.env.PREFIX}` : '';
@@ -59,12 +61,33 @@ function initServices(): Promise<void> {
   return servicesReady;
 }
 
+/** JSON 请求体上限：与 server.js 的 express.json({ limit: '4mb' }) 对齐（P2-11） */
+const JSON_BODY_LIMIT_BYTES = 4 * 1024 * 1024;
+
 /** 读取 JSON 请求体：dev 模式没有 express.json() */
 function readJsonBody(req: http.IncomingMessage): Promise<any> {
   return new Promise((resolve, reject) => {
     let raw = '';
-    req.on('data', (chunk) => { raw += chunk.toString(); });
-    req.on('end', () => { try { resolve(raw ? JSON.parse(raw) : {}); } catch (e) { reject(e); } });
+    let received = 0;
+    let aborted = false;
+    req.on('data', (chunk) => {
+      if (aborted) return;
+      received += chunk.length;
+      // 超限就断开，不把整个 body 收完再拒（与 express.json 行为一致）
+      if (received > JSON_BODY_LIMIT_BYTES) {
+        aborted = true;
+        const err: any = new Error(`请求体过大（上限 ${JSON_BODY_LIMIT_BYTES} 字节）`);
+        err.statusCode = 413;
+        reject(err);
+        req.destroy();
+        return;
+      }
+      raw += chunk.toString();
+    });
+    req.on('end', () => {
+      if (aborted) return;
+      try { resolve(raw ? JSON.parse(raw) : {}); } catch (e) { reject(e); }
+    });
     req.on('error', reject);
   });
 }
@@ -109,6 +132,22 @@ const config = defineConfig({
         // @ts-ignore
         CopyPlugin({ patterns: [] }),
         nunjucksPlugin,
+        {
+            // 安全响应头与 server.js / Electron 走同一份实现（server/utils/csp）。
+            // dev 下 Vite 会注入 HMR 内联脚本并用 eval 做 sourcemap，所以走宽松版 script-src；
+            // 其余指令（object-src / base-uri / frame-ancestors / form-action）仍然收紧。
+            name: 'vite-plugin-security-headers',
+            configureServer(server) {
+                server.middlewares.use((_req: Connect.IncomingMessage, res: http.ServerResponse, next: Connect.NextFunction) => {
+                    try {
+                        for (const [key, value] of Object.entries(securityHeaders({ dev: true }))) res.setHeader(key, value);
+                    } catch (err: any) {
+                        console.warn('[dev][security] 生成安全响应头失败: ' + (err && err.message ? err.message : err));
+                    }
+                    next();
+                });
+            },
+        },
         {
             name: 'copy-server-files',
             writeBundle: async () => {
@@ -221,7 +260,9 @@ const config = defineConfig({
                 server.middlewares.use(async (req: Connect.IncomingMessage, res: http.ServerResponse, next: Connect.NextFunction) => {
                     const requestUrl = new URL(req.url || '/', `http://${req.headers.host || 'localhost'}`);
                     const pathname = requestUrl.pathname;
-                    if (!isAllowedOrigin(req.headers.origin, req.headers.host)) {
+                    // 与 server.js 同一套口径：写操作必须带 Origin，GET / HEAD / OPTIONS 允许缺失
+                    const requireOrigin = !['GET', 'HEAD', 'OPTIONS'].includes(String(req.method || '').toUpperCase());
+                    if (!isAllowedOrigin(req.headers.origin, req.headers.host, { requireOrigin })) {
                         res.statusCode = 403;
                         res.end('Forbidden origin');
                         return;
@@ -271,9 +312,10 @@ const config = defineConfig({
                             res.end(JSON.stringify(handled.body));
                         } catch (err: any) {
                             console.error('[dev] Auth API Error:', err);
-                            res.statusCode = 500;
+                            // 413（请求体超限）不能报成 500：前端要能区分「内容太大」和「服务挂了」
+                            res.statusCode = err?.statusCode || 500;
                             res.setHeader('Content-Type', 'application/json');
-                            res.end(JSON.stringify({ ret: 500, msg: err?.message || 'Internal server error' }));
+                            res.end(JSON.stringify({ ret: res.statusCode, msg: err?.message || 'Internal server error' }));
                         }
                         return;
                     }
@@ -307,7 +349,8 @@ const config = defineConfig({
                     server.httpServer.on('upgrade', async (req, socket, head) => {
                         const requestUrl = new URL(req.url || '/', `http://${req.headers.host || 'localhost'}`);
                         if (requestUrl.pathname === '/ws/terminal') {
-                            if (!isAllowedOrigin(req.headers.origin, req.headers.host)) {
+                            // WebSocket 升级也是写操作，浏览器一定会带 Origin
+                            if (!isAllowedOrigin(req.headers.origin, req.headers.host, { requireOrigin: true })) {
                                 socket.write('HTTP/1.1 403 Forbidden\r\n\r\n');
                                 socket.destroy();
                                 return;
@@ -497,6 +540,13 @@ const config = defineConfig({
                                         safeSend(JSON.stringify({ type: 'ai-agent-event', event: { type: 'error', error: 'Missing params: message' } }));
                                         break;
                                     }
+                                    // AI 限流（P2-12）：与 REST 的 /api/ai/*（server/index.ts 里那一份）共用同一个桶，
+                                    // 两边不同步就会变成「dev 能刷、上线不能」或者反过来
+                                    const aiVerdict = takeToken('ai', ownerId, AI_BUCKET.capacity, AI_BUCKET.refillPerSecond);
+                                    if (!aiVerdict.allowed) {
+                                        safeSend(JSON.stringify({ type: 'ai-agent-event', event: { type: 'error', error: `AI 请求过于频繁，请 ${aiVerdict.retryAfterSeconds} 秒后再试`, code: 'rate_limited' } }));
+                                        break;
+                                    }
                                     const terminalSid = typeof aiSessionId === 'string' ? aiSessionId : '';
                                     const conversationId = chatId || terminalSid;
                                     if (!conversationId) {
@@ -652,6 +702,14 @@ async function serverRoute(req: Connect.IncomingMessage, res: http.ServerRespons
                 res.end(JSON.stringify({ success: false, error: uploadAccess.error, fileName }));
                 return true;
             }
+            // 上传次数限流（P2-12）：与 server.js 的 HTTP / WS 两条路同一个桶。
+            // 排在读 body 之前：超限的请求不该先把几十 MB 收完再被拒
+            const uploadVerdict = takeToken('upload', String(ctx?.userId || ''), UPLOAD_BUCKET.capacity, UPLOAD_BUCKET.refillPerSecond);
+            if (!uploadVerdict.allowed) {
+                res.writeHead(429, { 'Content-Type': 'application/json', 'Retry-After': String(uploadVerdict.retryAfterSeconds) });
+                res.end(JSON.stringify({ success: false, error: `上传过于频繁，请 ${uploadVerdict.retryAfterSeconds} 秒后再试`, fileName }));
+                return true;
+            }
             const chunks: Buffer[] = [];
             let receivedBytes = 0;
             let aborted = false;
@@ -738,8 +796,9 @@ async function serverRoute(req: Connect.IncomingMessage, res: http.ServerRespons
             res.end(JSON.stringify({ ret: status, msg: error?.message || '系统异常' }));
         }
     } catch (error: any) {
-        res.writeHead(500, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify({ ret: 500, msg: error.message || 'Internal server error' }));
+        const status = error?.statusCode || 500;
+        res.writeHead(status, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ ret: status, msg: error?.message || 'Internal server error' }));
     }
     return true;
 }

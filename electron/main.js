@@ -179,7 +179,48 @@ async function assertSessionAccess(token, sessionId, permissionKeys) {
   if (owner && owner !== user.userId) {
     return { ok: false, status: 403, error: 'Forbidden: session belongs to another user' };
   }
-  return { ok: true };
+  // user 一并带出去：调用方（上传限流）需要 userId 做限流维度，
+  // 单独再 resolveUser 一次会多跑一遍 authenticate
+  return { ok: true, user };
+}
+
+/**
+ * 上传相关的两条共享规则：文件名归一化 + 单文件字节上限。
+ *
+ * server.js 与 vite dev 都从 server/utils/security 取同一份实现，Electron 这条 IPC 以前
+ * 两个都没接 —— 等于同一个「上传」功能在三个宿主里只有两个做了限制。
+ * 这里也走 dist 产物，保证三宿主用的确实是同一份代码。
+ */
+function normalizeUploadName(name) {
+  return require(serverDist('utils', 'security.js')).normalizeUploadName(name);
+}
+
+let _uploadLimitBytes = null;
+function uploadLimitBytes() {
+  if (_uploadLimitBytes == null) {
+    _uploadLimitBytes = require(serverDist('utils', 'security.js')).maxUploadBytes();
+  }
+  return _uploadLimitBytes;
+}
+
+/**
+ * 速率限制（P2-12）：与 server.js / vite dev 用同一份实现。
+ * 模块缺失时降级为不限流并告警一次 —— 限流是加固项，不该因为产物不完整就让上传直接不可用。
+ */
+let _rateLimit = null;
+function rateLimit() {
+  if (_rateLimit) return _rateLimit;
+  try {
+    _rateLimit = require(serverDist('utils', 'rate-limit.js'));
+  } catch (e) {
+    console.warn('[security] 速率限制模块不可用，本次启动不限流: ' + (e && e.message ? e.message : e));
+    _rateLimit = {
+      UPLOAD_BUCKET: { capacity: 0, refillPerSecond: 0 },
+      AI_BUCKET: { capacity: 0, refillPerSecond: 0 },
+      takeToken: () => ({ allowed: true, retryAfterSeconds: 0 }),
+    };
+  }
+  return _rateLimit;
 }
 
 // ========== API IPC 处理（替代渲染进程 require） ==========
@@ -216,7 +257,10 @@ function setupApiIPC() {
     } catch (err) {
       const status = err?.statusCode || err?.status || 500;
       console.error('[IPC] API request failed:', err?.message || err);
-      return { status, data: { ret: status, msg: err?.message || 'Internal error' } };
+      const data = { ret: status, msg: err?.message || 'Internal error' };
+      // 与 server.js 保持同一份口径：只有 ApiError 显式带的 code 才回给渲染进程
+      if (err?.name === 'ApiError' && typeof err.code === 'string') data.code = err.code;
+      return { status, data };
     }
   });
 
@@ -231,13 +275,38 @@ function setupApiIPC() {
       if (!sessionId || !fileName || !fileData) {
         return { success: false, error: 'Missing sessionId, fileName, or fileData' };
       }
+      // 文件名先过共享的归一化（去 ../ 与 NUL）：HTTP / WS 两条路都过，这里以前是漏的
+      let safeName = '';
+      try {
+        safeName = normalizeUploadName(fileName);
+      } catch (e) {
+        return { success: false, error: e.message || 'Invalid file name' };
+      }
       const access = await assertSessionAccess(token, sessionId, ['files', 'terminal']);
       if (!access.ok) return { success: false, error: access.error };
-      console.log(`[IPC] File upload: session=${sessionId}, file=${fileName}, size=${fileData.byteLength || fileData.length}`);
+      // 上传次数限流（P2-12）：与 HTTP / WS 两条路同一个桶。排在量体积 / 转 Buffer 之前，
+      // 超限的请求不该白拷一份
+      const limiter = rateLimit();
+      const uploadVerdict = limiter.takeToken(
+        'upload',
+        String(access.user.userId),
+        limiter.UPLOAD_BUCKET.capacity,
+        limiter.UPLOAD_BUCKET.refillPerSecond,
+      );
+      if (!uploadVerdict.allowed) {
+        return { success: false, error: `上传过于频繁，请 ${uploadVerdict.retryAfterSeconds} 秒后再试`, fileName: safeName };
+      }
+      // 大小上限与 HTTP / WS 同一份配置：先量再转 Buffer，省得白拷一份超限数据
+      const incomingBytes = fileData.byteLength || fileData.length || 0;
+      const limit = uploadLimitBytes();
+      if (incomingBytes > limit) {
+        return { success: false, error: `File too large, limit ${limit} bytes`, fileName: safeName };
+      }
+      console.log(`[IPC] File upload: session=${sessionId}, file=${safeName}, size=${incomingBytes}`);
       const buffer = Buffer.from(fileData);
       // tracked 版本会顺手把这次传输记进审计（管理员在账号管理页看得到）
-      const bytes = await services.sshService.uploadFileTracked(sessionId, fileName, buffer);
-      return { success: true, bytes, fileName };
+      const bytes = await services.sshService.uploadFileTracked(sessionId, safeName, buffer);
+      return { success: true, bytes, fileName: safeName };
     } catch (err) {
       console.error('[IPC] File upload error:', err);
       return { success: false, error: err.message };
@@ -255,11 +324,20 @@ function setupApiIPC() {
       if (!sessionId || !remotePath) {
         return { success: false, error: 'Missing sessionId or remotePath' };
       }
+      // 保存对话框的默认名只取基名：带着目录段会被 path.join 拼到家目录里的任意子路径
+      let safeName = '';
+      if (fileName) {
+        try {
+          safeName = path.basename(normalizeUploadName(fileName));
+        } catch (e) {
+          return { success: false, error: e.message || 'Invalid file name' };
+        }
+      }
       const access = await assertSessionAccess(token, sessionId, ['files', 'terminal']);
       if (!access.ok) return { success: false, error: access.error };
       const buffer = await services.sshService.downloadFileTracked(sessionId, remotePath);
       const { dialog } = require('electron');
-      const defaultName = fileName || path.basename(remotePath) || 'download';
+      const defaultName = safeName || path.basename(remotePath) || 'download';
       const { canceled, filePath } = await dialog.showSaveDialog({
         title: 'Save file as',
         defaultPath: path.join(os.homedir(), defaultName),
@@ -276,6 +354,9 @@ function setupApiIPC() {
   });
 
   // 查询当前终端所在目录（Electron 模式：上传前由前端拉取，确保文件落到当前目录）
+  //
+  // 这条通道不传文件名，所以没有 normalizeUploadName 可接 —— 报告里把它与上传/下载并列
+  // 是按行号归类的笔误；它需要的鉴权（assertSessionAccess）本来就在。
   ipcMain.handle('terminal:get-cwd', async (_event, payload) => {
     const services = await ensureServicesReady();
     if (!services) {
@@ -310,7 +391,12 @@ function setupClipboardIPC() {
   ipcMain.on('clipboard:write', (_event, text) => {
     clipboard.writeText(text);
   });
-  ipcMain.handle('clipboard:read', () => {
+  // 读剪贴板与其它 IPC 一样先验令牌：剪贴板里常有口令 / 私钥，
+  // 以前这个通道完全无鉴权，等于任何能在渲染进程跑脚本的人都能把它整段拿走。
+  ipcMain.handle('clipboard:read', async (event, payload) => {
+    const token = typeof payload === 'string' ? payload : String(payload?.token || '');
+    const user = await resolveUser(token, event.sender.id);
+    if (!user) return '';
     return clipboard.readText();
   });
 }
@@ -505,6 +591,19 @@ function setupTerminalIPC() {
             send({ type: 'ai-agent-event', event: { type: 'error', error: 'Missing params: message' } });
             return;
           }
+          // AI 限流（P2-12）：与 server.js / vite 的 WS 以及 REST 的 /api/ai/* 共用同一个桶，
+          // 三宿主不同步就会变成「桌面能刷、上线不能」或者反过来
+          const aiLimiter = rateLimit();
+          const aiVerdict = aiLimiter.takeToken(
+            'ai',
+            String(user.userId),
+            aiLimiter.AI_BUCKET.capacity,
+            aiLimiter.AI_BUCKET.refillPerSecond,
+          );
+          if (!aiVerdict.allowed) {
+            send({ type: 'ai-agent-event', event: { type: 'error', error: `AI 请求过于频繁，请 ${aiVerdict.retryAfterSeconds} 秒后再试`, code: 'rate_limited' } });
+            return;
+          }
           const terminalSid = typeof aiSessionId === 'string' ? aiSessionId : '';
           const conversationId = chatId || terminalSid;
           if (!conversationId) {
@@ -620,6 +719,8 @@ function createWindow(loadTarget) {
     icon: path.join(__dirname, '..', 'public', process.platform === 'darwin' ? 'favicon.icns' : process.platform === 'win32' ? 'favicon.ico' : 'favicon.png'),
     webPreferences: {
       preload: path.join(__dirname, 'preload.js'),
+      // 三个开关是渲染进程与 Node 之间的全部隔离手段，缺一个就是「网页里的 JS 能直接碰文件系统」：
+      // contextIsolation 隔开 preload 与页面全局，nodeIntegration 关掉页面侧 require，sandbox 把渲染进程关进 OS 沙箱
       nodeIntegration: false,
       contextIsolation: true,
       sandbox: true,
@@ -728,6 +829,31 @@ function setupMenu() {
 // ========== 应用生命周期 ==========
 
 app.whenReady().then(() => {
+  // 安全响应头：与 server.js / vite dev 同一份实现（server/utils/csp）
+  const viewIndexPath = path.join(__dirname, '..', 'dist', 'view', 'index.html');
+  let securityHeadersFn = null;
+  try {
+    securityHeadersFn = require(serverDist('utils', 'csp.js')).securityHeaders;
+  } catch (e) {
+    console.warn('[Electron] CSP 模块不可用，本次启动不下发安全响应头: ' + e.message);
+  }
+
+  /** 只给 HTML 响应包头；包装失败就原样返回，绝不因为加个头把页面搞成加载失败 */
+  async function withSecurityHeaders(responsePromise) {
+    const response = await responsePromise;
+    if (!securityHeadersFn) return response;
+    const contentType = response.headers.get('content-type') || '';
+    if (!contentType.includes('text/html')) return response;
+    try {
+      const headers = new Headers(response.headers);
+      for (const [key, value] of Object.entries(securityHeadersFn({ htmlPath: viewIndexPath }))) headers.set(key, value);
+      return new Response(response.body, { status: response.status, statusText: response.statusText, headers });
+    } catch (e) {
+      console.warn('[Electron] 包装安全响应头失败: ' + e.message);
+      return response;
+    }
+  }
+
   // 注册 app:// 协议处理器（生产模式加载本地文件）
   protocol.handle('app', (request) => {
     const { pathname } = new URL(request.url);
@@ -738,9 +864,9 @@ app.whenReady().then(() => {
     // Web 那边有 server.js 的 SPA fallback 兼底，桌面端只能在这里自己做。
     const isFile = path.extname(pathname) !== '';
     if (!isFile || !fs.existsSync(filePath)) {
-      return net.fetch('file://' + path.join(__dirname, '..', 'dist', 'view', 'index.html'));
+      return withSecurityHeaders(net.fetch('file://' + path.join(__dirname, '..', 'dist', 'view', 'index.html')));
     }
-    return net.fetch('file://' + filePath);
+    return withSecurityHeaders(net.fetch('file://' + filePath));
   });
 
   setupApiIPC();

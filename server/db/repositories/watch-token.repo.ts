@@ -78,7 +78,7 @@ export async function listWatchTokens(ownerId: string, limit = 50): Promise<Watc
       WHERE owner_id = ?
       ORDER BY id DESC
       LIMIT ?`,
-    [ownerId, Math.min(Math.max(Number(limit) || 50, 1), 200)],
+    [ownerId, Math.min(Math.max(Math.trunc(Number(limit) || 50), 1), 200)],
   );
   return rows.map(mapRow);
 }

@@ -227,15 +227,39 @@ export async function listSuccessfulCommandsAfter(
   return rows.map(toEntry);
 }
 
-/** 导出用：某个账号在一段日期范围内的全部流水 */
-export async function listAuditRange(ownerId: string, startDate: string, endDate: string): Promise<AuditEventRow[]> {
+/** 单次导出最多拉多少行：再大就不是「导出」而是「把整张表当下载源用」了 */
+export const AUDIT_EXPORT_MAX_ROWS = 10000;
+
+/**
+ * 导出用：某个账号在一段日期范围内的流水。
+ *
+ * 必须分页：原先没有任何 LIMIT，一个请求就能把该账号的全部审计拉进 Node 堆里，
+ * 几十万个对象的 JSON.stringify 足够把进程打死（DoS）。
+ */
+export async function listAuditRange(
+  ownerId: string,
+  startDate: string,
+  endDate: string,
+  limit: number = AUDIT_EXPORT_MAX_ROWS,
+  offset = 0,
+): Promise<{ entries: AuditEventRow[]; total: number }> {
+  const countRow = await queryOne<{ n: number }>(
+    `SELECT COUNT(*) AS n FROM audit_events WHERE owner_id = ? AND audit_date BETWEEN ? AND ?`,
+    [ownerId, startDate, endDate],
+  );
+
+  // LIMIT / OFFSET 走内联整数：预处理占位符在部分驱动/服务端组合下不接受
+  const safeLimit = Math.min(Math.max(Math.trunc(Number(limit) || AUDIT_EXPORT_MAX_ROWS), 1), AUDIT_EXPORT_MAX_ROWS);
+  const safeOffset = Math.max(Math.trunc(Number(offset) || 0), 0);
+
   const rows = await query<any>(
     `SELECT ${SELECT_COLUMNS} FROM audit_events
      WHERE owner_id = ? AND audit_date BETWEEN ? AND ?
-     ORDER BY occurred_at DESC`,
+     ORDER BY occurred_at DESC, id
+     LIMIT ${safeLimit} OFFSET ${safeOffset}`,
     [ownerId, startDate, endDate],
   );
-  return rows.map(toEntry);
+  return { entries: rows.map(toEntry), total: Number(countRow?.n) || 0 };
 }
 
 export async function countAuditByStatus(ownerId: string, date: string): Promise<Record<string, number>> {

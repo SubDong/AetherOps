@@ -70,6 +70,36 @@ end
 return ttl
 `;
 
+/**
+ * 吊销：删令牌 + 「索引仍指向它才清索引」必须是一个原子操作。
+ *
+ * 原来 DEL / GET / DEL 三步之间能插进一次重新登录：索引已经被换成新令牌，
+ * 而旧请求读到的还是旧值 —— 于是把新令牌的索引删了。表现是「刚登录就被踢下线」。
+ * 只有在索引确实指向本令牌时才删，这层保护不能省，但必须放进同一个脚本里。
+ */
+const REMOVE_SCRIPT = `
+redis.call('DEL', KEYS[1])
+if ARGV[1] == '' then
+  return 0
+end
+if redis.call('GET', KEYS[2]) == ARGV[1] then
+  return redis.call('DEL', KEYS[2])
+end
+return 0
+`;
+
+/**
+ * 踢下线：读索引 → 删令牌 → 删索引三步同样要原子。
+ * 否则踢掉的是上一枚令牌，本该被踢的那枚还活着。
+ */
+const KICK_SCRIPT = `
+local hash = redis.call('GET', KEYS[1])
+if hash then
+  redis.call('DEL', ARGV[1] .. hash)
+end
+return redis.call('DEL', KEYS[1])
+`;
+
 function tokenKey(tokenHash: string): string {
   return redisKey(`token:${tokenHash}`);
 }
@@ -108,20 +138,21 @@ const redisTokenStore: TokenStore = {
 
   async remove(tokenHash, userId) {
     const client = await getRedis();
-    await client.del(tokenKey(tokenHash));
-    if (!userId) return;
-    const indexKey = userTokenKey(userId);
-    const current = await redisGet(indexKey);
-    // 只有当索引还指向这个令牌时才删，避免把「重新登录后的新令牌」索引清掉
-    if (current === tokenHash) await client.del(indexKey);
+    // 原子（见 REMOVE_SCRIPT）。userId 为空时只删令牌本身，ARGV[1] 传空串让脚本提前返回，
+    // 不会去碰那个拼出来的空 user key
+    await client.eval(REMOVE_SCRIPT, {
+      keys: [tokenKey(tokenHash), userTokenKey(userId || '')],
+      arguments: [userId ? tokenHash : ''],
+    });
   },
 
   async kick(userId) {
     const client = await getRedis();
-    const indexKey = userTokenKey(userId);
-    const tokenHash = await redisGet(indexKey);
-    if (tokenHash) await client.del(tokenKey(tokenHash));
-    await client.del(indexKey);
+    await client.eval(KICK_SCRIPT, {
+      keys: [userTokenKey(userId)],
+      // ARGV[1] 是 token key 前缀，Lua 里用来拼出旧令牌的 key
+      arguments: [redisKey('token:')],
+    });
   },
 };
 

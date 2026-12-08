@@ -62,6 +62,17 @@ function migrateLegacyDataDir(dir: string): void {
 }
 
 /**
+ * 纯计算的数据目录（无任何副作用）。
+ *
+ * getDataDir() 首次调用会触发旧目录搬迁并打一行日志，只适合启动期与真正要写文件时用；
+ * 路径校验这类「每次文件操作都要问一遍」的场景必须用它，否则每个请求都会打日志，
+ * 极端情况下还会在「只是校验一个路径」时顺手改动磁盘。
+ */
+export function resolveDataDir(): string {
+  return process.env.AETHEROPS_DATA_DIR || path.join(os.homedir(), NEW_DATA_DIRNAME);
+}
+
+/**
  * 获取数据目录路径（统一入口）
  * 所有需要写入的文件（PID、日志、配置、会话等）都必须通过此函数获取目录
  *
@@ -69,7 +80,7 @@ function migrateLegacyDataDir(dir: string): void {
  * 副作用：首次调用时会把旧版的 ~/.aicmd 搬迁过来（见 migrateLegacyDataDir）
  */
 export function getDataDir(): string {
-  const dir = process.env.AETHEROPS_DATA_DIR || path.join(os.homedir(), NEW_DATA_DIRNAME);
+  const dir = resolveDataDir();
   migrateLegacyDataDir(dir);
   console.log(`[data-dir] getDataDir: ${dir}, home: ${os.homedir()}`);
   return dir;

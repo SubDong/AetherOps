@@ -3,6 +3,7 @@ import {
   insertAuditEvent,
   queryAuditEvents,
   listAuditRange,
+  AUDIT_EXPORT_MAX_ROWS,
   countAuditByStatus,
   listAuditDates,
   deleteAuditBefore,
@@ -174,17 +175,40 @@ export class AuditService {
   }
 
   /**
-   * 获取多日审计日志（用于导出）
+   * 获取多日审计日志（用于导出）。
+   * 返回 total：调用方必须知道「区间里一共有多少条」，否则无法判断是否被截断。
    */
-  async getLogsRange(ownerId: string, startDate: string, endDate: string): Promise<AuditEntry[]> {
-    return listAuditRange(ownerId, startDate, endDate);
+  async getLogsRange(
+    ownerId: string,
+    startDate: string,
+    endDate: string,
+    limit: number = AUDIT_EXPORT_MAX_ROWS,
+    offset = 0,
+  ): Promise<{ entries: AuditEntry[]; total: number }> {
+    return listAuditRange(ownerId, startDate, endDate, limit, offset);
   }
 
   /**
-   * 导出审计日志
+   * 导出审计日志。
+   *
+   * 超限时直接报错而不是「静默截断」：审计导出被悄悄截断比导不出来更危险 ——
+   * 拿到文件的人会以为这就是全部。
    */
-  async exportLogs(ownerId: string, startDate: string, endDate: string, format: 'json' | 'csv' = 'json'): Promise<string> {
-    const entries = await this.getLogsRange(ownerId, startDate, endDate);
+  async exportLogs(
+    ownerId: string,
+    startDate: string,
+    endDate: string,
+    format: 'json' | 'csv' = 'json',
+    offset = 0,
+  ): Promise<string> {
+    const safeOffset = Math.max(Math.trunc(Number(offset) || 0), 0);
+    const { entries, total } = await this.getLogsRange(ownerId, startDate, endDate, AUDIT_EXPORT_MAX_ROWS, safeOffset);
+    if (safeOffset + entries.length < total) {
+      throw new Error(
+        `导出范围过大：区间内共 ${total} 条，单次上限 ${AUDIT_EXPORT_MAX_ROWS} 条。` +
+        `请缩小日期范围，或用 offset 分页导出（当前 offset=${safeOffset}）。`,
+      );
+    }
 
     if (format === 'csv') {
       const header = 'id,timestamp,datetime,sessionId,sessionName,connectionId,userMessage,tool,command,status,duration,rewrittenFrom';

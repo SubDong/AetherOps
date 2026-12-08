@@ -51,7 +51,10 @@
         <!-- 密码认证 -->
         <div v-if="form.authType === 'password'" class="mb-3">
           <label class="form-label fw-bold">{{ t('connection.passwordLabel') }}</label>
-          <input type="password" class="form-control" v-model="form.password" :placeholder="t('connection.passwordPlaceholder')">
+          <input type="password" class="form-control" v-model="form.password" :placeholder="t('connection.passwordPlaceholder')" autocomplete="new-password">
+          <small v-if="editingConnection" class="form-text text-muted">
+            <i class="bi bi-shield-lock me-1"></i>{{ t('connection.secretKeepHint') }}
+          </small>
         </div>
 
         <!-- 私钥认证 -->
@@ -60,8 +63,11 @@
           <textarea class="form-control" v-model="form.privateKey" rows="5" :placeholder="t('connection.privateKeyPlaceholder')"></textarea>
           <div class="mt-2">
             <label class="form-label">{{ t('connection.passphrase') }}</label>
-            <input type="password" class="form-control" v-model="form.passphrase" :placeholder="t('connection.passphrasePlaceholder')">
+            <input type="password" class="form-control" v-model="form.passphrase" :placeholder="t('connection.passphrasePlaceholder')" autocomplete="new-password">
           </div>
+          <small v-if="editingConnection" class="form-text text-muted d-block mt-1">
+            <i class="bi bi-shield-lock me-1"></i>{{ t('connection.secretKeepHint') }}
+          </small>
           <div class="mt-2">
             <button type="button" class="btn btn-sm btn-outline-secondary" @click="loadPrivateKey">
               <i class="bi bi-folder-open me-1"></i>{{ t('connection.loadFromFile') }}
@@ -258,6 +264,11 @@ function open(connection?: any) {
   if (connection) {
     editingConnection.value = connection.id;
     Object.assign(form, defaultForm(), connection);
+    // 凭据不下发：后端只回占位值，这里一律清空，「留空 = 不修改」（后端按空值不覆盖处理）。
+    // 不清空的话，占位值会被当成真口令存回去。
+    form.password = '';
+    form.privateKey = '';
+    form.passphrase = '';
     showStartupScript.value = !!connection.startupScript || !!connection.forwardAgent;
     // 从 options 中提取保活配置
     if (connection.options?.keepaliveInterval !== undefined) {
@@ -357,6 +368,11 @@ async function saveConnection() {
 async function testConn() {
   if (!form.host || !form.username) {
     toast.warning(t('connection.hostUsernameTestRequired'));
+    return;
+  }
+  // 已保存的凭据不会回显，所以测试必须重新填一遍，否则会拿「空凭据」去拨号
+  if (editingConnection.value && !form.password && !form.privateKey) {
+    toast.warning(t('connection.testNeedsSecret'));
     return;
   }
   testing.value = true;

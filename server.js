@@ -19,6 +19,25 @@ const {
 } = require('./dist/server/utils/security');
 // 终端 socket 的共享登记表：紧急断开由业务层触发，但它拿不到 wss，只能靠这张表找到人
 const { registerTerminalSocket, unregisterTerminalSocket } = require('./dist/server/utils/socket-registry');
+// 速率限制（P2-12）：登录锁定 / 上传 / AI 令牌桶，三宿主共用 server/utils/rate-limit。
+// 缺模块时降级为不限流并告警一次（与上面 CSP 同一套处理）：限流是加固项，
+// 不该因为产物不完整就让整个进程起不来。
+let rateLimit = null;
+try {
+  rateLimit = require('./dist/server/utils/rate-limit');
+} catch (err) {
+  console.warn('[security] 速率限制模块不可用，本次启动不限流: ' + (err && err.message ? err.message : err));
+}
+
+/**
+ * 取一个令牌桶配额；rateLimit 模块缺失时放行（见上面降级说明）。
+ * specName 是 rate-limit 模块里导出的桶常量名（UPLOAD_BUCKET / AI_BUCKET）。
+ */
+function takeToken(bucket, key, specName) {
+  if (!rateLimit) return { allowed: true, retryAfterSeconds: 0 };
+  const spec = rateLimit[specName];
+  return rateLimit.takeToken(bucket, key, spec.capacity, spec.refillPerSecond);
+}
 const dataDir = ensureDataDir();
 // 账号体系：登录/注册/OAuth2 令牌/账号管理这些端点在两种宿主里共用同一份实现
 const { PUBLIC_PATHS, handleAccountRoutes } = require('./dist/server/routes/auth.routes');
@@ -79,8 +98,37 @@ const server = http.createServer(app);
 // 静态文件目录
 const staticDir = path.join(__dirname, 'dist');
 
-// 解析 JSON 请求体
-app.use(express.json());
+// 安全响应头（CSP + nosniff + Referrer-Policy）。
+// 打包态（VSCode 扩展 runtime）下 dist/server 可能已被内联删除，缺模块时降级为不下发头，不能因此起不来。
+// AETHEROPS_CSP=off 是应急出口：CSP 写错会白屏，留一个不改代码就能回滚的开关。
+const viewIndexPath = path.join(staticDir, 'view', 'index.html');
+let securityHeadersFn = null;
+try {
+  securityHeadersFn = require('./dist/server/utils/csp').securityHeaders;
+} catch (err) {
+  console.warn('[security] CSP 模块不可用，本次启动不下发安全响应头: ' + (err && err.message ? err.message : err));
+}
+let securityHeaderWarned = false;
+app.use((req, res, next) => {
+  if (securityHeadersFn) {
+    try {
+      for (const [key, value] of Object.entries(securityHeadersFn({ htmlPath: viewIndexPath }))) res.setHeader(key, value);
+    } catch (err) {
+      if (!securityHeaderWarned) {
+        securityHeaderWarned = true;
+        console.warn('[security] 生成安全响应头失败: ' + (err && err.message ? err.message : err));
+      }
+    }
+  }
+  next();
+});
+
+// 解析 JSON 请求体。
+// limit 必须显式给（P2-11）：express.json() 的默认 100kb 是按「表单提交」定的，
+// 而这里有 saveDisplayHistory / saveSkill / chat 这类带正文的接口，长对话会直接被打挂；
+// 但也不能不限 —— 登录与注册是公开端点，一个未登录的 POST 就能把内存吃满。
+const JSON_BODY_LIMIT = process.env.AETHEROPS_JSON_BODY_LIMIT || '4mb';
+app.use(express.json({ limit: JSON_BODY_LIMIT }));
 
 // 检查 server 构建产物
 const serverIndexPath = path.join(__dirname, 'dist/server/index.js');
@@ -97,7 +145,10 @@ if (!process.env.AETHEROPS_BUNDLED && !fs.existsSync(serverIndexPath)) {
 app.use(async (req, res, next) => {
   const origin = req.headers.origin;
   const host = req.headers.host;
-  if (!isAllowedOrigin(origin, host)) {
+  // 写操作必须带 Origin（浏览器同源 POST 也会发）；GET / HEAD / OPTIONS 允许缺失，
+  // 因为浏览器同源 GET 本来就不发这个头，强制要求会把整站读接口打挂。
+  const requireOrigin = !['GET', 'HEAD', 'OPTIONS'].includes(String(req.method || '').toUpperCase());
+  if (!isAllowedOrigin(origin, host, { requireOrigin })) {
     res.statusCode = 403;
     res.end('Forbidden origin');
     return;
@@ -194,6 +245,14 @@ app.post('/api/file-upload', async (req, res) => {
   }
   const access = assertSessionAccess(req, sessionId, ['files', 'terminal']);
   if (!access.ok) { res.status(access.status).json({ success: false, error: access.error, fileName }); return; }
+  // 上传次数限流（P2-12）：体积与并发数此前已经管了，这里管「每秒能发几次」。
+  // 排在读 body 之前：超限的请求不该先把几十 MB 收完再被拒
+  const uploadVerdict = takeToken('upload', String(req.user.userId), 'UPLOAD_BUCKET');
+  if (!uploadVerdict.allowed) {
+    res.setHeader('Retry-After', String(uploadVerdict.retryAfterSeconds));
+    res.status(429).json({ success: false, error: `上传过于频繁，请 ${uploadVerdict.retryAfterSeconds} 秒后再试`, fileName });
+    return;
+  }
   try {
     const serverModule = require('./dist/server/index.js');
     const { sshService } = serverModule;
@@ -305,7 +364,12 @@ app.use('/api/', async (req, res, next) => {
     } catch (error) {
       console.error('API Error:', error);
       // ApiError 带 statusCode：401/403 不能都报成 500，否则前端无法区分「该重登」和「没权限」
-      res.status(error.statusCode || 500).json({ ret: error.statusCode || 500, msg: error.message || 'Internal server error' });
+      const status = error.statusCode || 500;
+      const body = { ret: status, msg: error.message || 'Internal server error' };
+      // code 只在 ApiError 显式带了的时候才回：前端靠它分支（弹口令框重试 / 提示去找管理员），
+      // 底层的 Node 错误码（ENOENT 之类）不往外送
+      if (error.name === 'ApiError' && typeof error.code === 'string') body.code = error.code;
+      res.status(status).json(body);
     }
   } else {
     next();
@@ -313,24 +377,75 @@ app.use('/api/', async (req, res, next) => {
 });
 
 // 静态文件
-app.use('/public', express.static(path.join(staticDir, 'public'), { dotfiles: 'allow' }));
+// dotfiles: 'deny' —— 构建产物里本就不该有 .env / .npmrc 这类文件，而 '/public' 是按 URL 直出的，
+// 一旦有人往 dist/public 里放了 dotfile，'allow' 就是把它原样发给任何未登录的访问者。
+app.use('/public', express.static(path.join(staticDir, 'public'), { dotfiles: 'deny' }));
 
 // SPA fallback
 app.use((req, res) => {
   const indexPath = path.join(staticDir, 'view', 'index.html');
-  res.sendFile(indexPath, { dotfiles: 'allow' }, (err) => {
+  res.sendFile(indexPath, { dotfiles: 'deny' }, (err) => {
     if (err) {
       res.status(500).send('Error loading index.html:' + err.toString());
     }
   });
 });
 
+// 请求体超限（P2-11）：express.json 抛的 err 带 status=413 / type='entity.too.large'。
+// 不挂这个处理器会走 express 默认错误页（HTML），前端拿到的不是 JSON，
+// 表现是「提交大 JSON 时前端报一个看不懂的错」。
+app.use((err, req, res, next) => {
+  if (err && (err.type === 'entity.too.large' || err.status === 413)) {
+    res.status(413).json({ ret: 413, msg: `请求体过大（上限 ${JSON_BODY_LIMIT}）` });
+    return;
+  }
+  next(err);
+});
+
 // WebSocket 文件消息限制跟随上传限制，base64 约有 33% 膨胀
 const wss = new WebSocket.Server({ server, path: '/ws/terminal', maxPayload: Math.ceil(uploadLimitBytes * 1.4) });
 console.log(`[WS] WebSocket server created on path /ws/terminal (maxPayload: ${Math.ceil(uploadLimitBytes * 1.4)} bytes)`);
 
-// 分块上传缓冲区: uploadId -> { chunks: string[], totalChunks: number, fileName: string, sessionId: string }
+// 分块上传缓冲区: uploadId -> { chunks, totalChunks, fileName, sessionId, ownerId, ws, receivedChunks, receivedBytes, createdAt }
+//
+// ownerId / ws 必须随记录一起存：pendingUploads 是全局 Map、uploadId 由客户端生成，
+// 不校归属就等于「猜到别人的 uploadId 就能把文件写进别人的会话」。
 const pendingUploads = new Map();
+
+/** 单个上传最长存活时间：超过就当客户端已经放弃 */
+const UPLOAD_TTL_MS = 5 * 60 * 1000;
+/** 单账号同时进行的分块上传上限：防止靠 start 无限堆积 Buffer */
+const MAX_PENDING_UPLOADS_PER_OWNER = 3;
+
+/**
+ * 扫掉过期记录。没有定时器：挂在 start / chunk / end 三个入口前顺手跑一遍，
+ * 正常流量下足够，不正常（大量 start）时反而会扫得更勤。
+ */
+function sweepPendingUploads() {
+  const now = Date.now();
+  for (const [id, upload] of pendingUploads) {
+    if (now - upload.createdAt > UPLOAD_TTL_MS) {
+      pendingUploads.delete(id);
+      console.warn(`[WS] Chunked upload expired: id=${id}, file=${upload.fileName}`);
+    }
+  }
+}
+
+/**
+ * 取一条属于当前账号的上传记录。
+ *
+ * 不属于当前账号时返回 null 而不是报错：对外统一是「Upload session not found」，
+ * 不给攻击者一个「这个 uploadId 存在」的探测口。
+ */
+function takeOwnUpload(uploadId, currentOwnerId) {
+  const upload = uploadId ? pendingUploads.get(uploadId) : null;
+  if (!upload) return null;
+  if (upload.ownerId !== currentOwnerId) {
+    console.warn(`[WS] 拒绝访问他人上传: user=${currentOwnerId} upload=${uploadId} owner=${upload.ownerId}`);
+    return null;
+  }
+  return upload;
+}
 
 // 跟踪 sessionId -> WebSocket 映射（用于推送监控事件）
 const wsBySessionId = new Map();
@@ -362,7 +477,8 @@ wss.on('connection', async (ws, req) => {
   ws.on('message', bufferEarlyMessage);
 
   const requestUrl = new URL(req.url, `http://${req.headers.host || 'localhost'}`);
-  if (!isAllowedOrigin(req.headers.origin, req.headers.host)) {
+  // WebSocket 升级也是写操作（建会话、传文件），且浏览器一定会带 Origin
+  if (!isAllowedOrigin(req.headers.origin, req.headers.host, { requireOrigin: true })) {
     ws.close(1008, 'Forbidden origin');
     return;
   }
@@ -469,7 +585,8 @@ wss.on('connection', async (ws, req) => {
   }
 
   const handleMessage = async (raw) => {
-    console.log(`[WS] Received raw message: ${raw.toString().substring(0, 200)}`);
+    // 不记录原始报文：终端输入里可能有 mysql -p / sudo 的口令与私钥内容，
+    // 落进 server.log 就等于明文留在磁盘上，随日志导出扩散。排查只看下面那行的 type + sessionId。
     let msg;
     try {
       msg = JSON.parse(raw.toString());
@@ -581,6 +698,12 @@ wss.on('connection', async (ws, req) => {
             ws.send(JSON.stringify({ type: 'ai-agent-event', event: { type: 'error', error: 'Missing params: message' } }));
             break;
           }
+          // AI 限流（P2-12）：与 REST 的 /api/ai/* 共用同一个桶，两条入口共用一份配额
+          const aiVerdict = takeToken('ai', ownerId, 'AI_BUCKET');
+          if (!aiVerdict.allowed) {
+            ws.send(JSON.stringify({ type: 'ai-agent-event', event: { type: 'error', error: `AI 请求过于频繁，请 ${aiVerdict.retryAfterSeconds} 秒后再试`, code: 'rate_limited' } }));
+            break;
+          }
           const { aiService } = serverModule;
           if (!aiService) {
             ws.send(JSON.stringify({ type: 'ai-agent-event', event: { type: 'error', error: 'AI service unavailable' } }));
@@ -625,6 +748,12 @@ wss.on('connection', async (ws, req) => {
           if (!sid || !fileName || !fileData) {
             console.error(`[WS] file-upload missing params: sid=${sid}, fileName=${fileName}, hasData=${!!fileData}`);
             ws.send(JSON.stringify({ type: 'file-upload-result', success: false, error: 'Missing params', fileName }));
+            break;
+          }
+          // 上传次数限流（P2-12）：排在 base64 解码之前，超限的请求不该白解一遍
+          const singleVerdict = takeToken('upload', ownerId, 'UPLOAD_BUCKET');
+          if (!singleVerdict.allowed) {
+            ws.send(JSON.stringify({ type: 'file-upload-result', success: false, error: `上传过于频繁，请 ${singleVerdict.retryAfterSeconds} 秒后再试`, fileName }));
             break;
           }
           const fileBuffer = Buffer.from(fileData, 'base64');
@@ -675,15 +804,32 @@ wss.on('connection', async (ws, req) => {
             ws.send(JSON.stringify({ type: 'file-upload-result', success: false, error: 'Invalid upload params', fileName: startFileName }));
             break;
           }
+          // 上传次数限流（P2-12）：按「开始一次上传」计费，chunk / end 不重复计 ——
+          // 它们属于一次已经计过费的会话，否则大文件会被自己的分块数扣完额度
+          const chunkedVerdict = takeToken('upload', ownerId, 'UPLOAD_BUCKET');
+          if (!chunkedVerdict.allowed) {
+            ws.send(JSON.stringify({ type: 'file-upload-result', success: false, error: `上传过于频繁，请 ${chunkedVerdict.retryAfterSeconds} 秒后再试`, fileName: startFileName }));
+            break;
+          }
+          sweepPendingUploads();
+          let ownerPending = 0;
+          for (const upload of pendingUploads.values()) {
+            if (upload.ownerId === ownerId) ownerPending++;
+          }
+          if (ownerPending >= MAX_PENDING_UPLOADS_PER_OWNER) {
+            ws.send(JSON.stringify({ type: 'file-upload-result', success: false, error: `Too many concurrent uploads (limit ${MAX_PENDING_UPLOADS_PER_OWNER})`, fileName: startFileName }));
+            break;
+          }
           console.log(`[WS] Chunked upload start: id=${uploadId}, file=${startFileName}, chunks=${totalChunks}`);
-          pendingUploads.set(uploadId, { chunks: new Array(totalChunks), totalChunks, fileName: startFileName, sessionId: sid, receivedChunks: 0, receivedBytes: 0, createdAt: Date.now() });
+          pendingUploads.set(uploadId, { chunks: new Array(totalChunks), totalChunks, fileName: startFileName, sessionId: sid, ownerId, ws, receivedChunks: 0, receivedBytes: 0, createdAt: Date.now() });
           break;
         }
 
         case 'file-upload-chunk': {
           // 分块上传 - 数据块
           const { uploadId: chunkId, chunkIndex, data: chunkData } = data || {};
-          const upload = chunkId ? pendingUploads.get(chunkId) : null;
+          sweepPendingUploads();
+          const upload = takeOwnUpload(chunkId, ownerId);
           if (!upload) {
             ws.send(JSON.stringify({ type: 'file-upload-result', success: false, error: 'Upload session not found' }));
             break;
@@ -713,11 +859,23 @@ wss.on('connection', async (ws, req) => {
         case 'file-upload-end': {
           // 分块上传 - 结束，拼接并 SFTP 写入
           const { uploadId: endId } = data || {};
-          const endUpload = endId ? pendingUploads.get(endId) : null;
+          sweepPendingUploads();
+          const endUpload = takeOwnUpload(endId, ownerId);
           if (!endUpload) {
-            console.error(`[WS] file-upload-end: upload session not found: ${endId}`);
+            console.error(`[WS] file-upload-end: upload session not found or not owned: ${endId}`);
             ws.send(JSON.stringify({ type: 'file-upload-result', success: false, error: 'Upload session not found' }));
             break;
+          }
+          // 写入前再校一次会话归属：上传可能跨了会话生命周期，
+          // 期间会话被关掉或转给别人，都不该再往里写。
+          {
+            const targetOwner = sshService.getSessionOwner(endUpload.sessionId);
+            if (targetOwner && targetOwner !== ownerId) {
+              console.warn(`[WS] 拒绝写入他人会话: user=${ownerId} session=${endUpload.sessionId}`);
+              pendingUploads.delete(endId);
+              ws.send(JSON.stringify({ type: 'file-upload-result', success: false, error: 'Forbidden: session belongs to another user', fileName: endUpload.fileName }));
+              break;
+            }
           }
           try {
             console.log(`[WS] Chunked upload end: id=${endId}, file=${endUpload.fileName}, received=${endUpload.receivedChunks}/${endUpload.totalChunks}`);
@@ -818,6 +976,11 @@ wss.on('connection', async (ws, req) => {
   ws.on('close', () => {
     console.log(`[WS] Client disconnected, sessionId: ${sessionId}`);
     unregisterTerminalSocket(ownerId, ws);
+    // 连接断了，这个 socket 上没传完的分块上传不会再有人来收尾：立刻释放，别等 TTL。
+    // 按 ws 而不是按 ownerId 过滤：同一账号可能开了多个标签页，不能互相误杀。
+    for (const [id, upload] of pendingUploads) {
+      if (upload.ws === ws) pendingUploads.delete(id);
+    }
     // 移除 sessionId -> ws 映射
     if (sessionId) {
       wsBySessionId.delete(sessionId);
@@ -937,9 +1100,67 @@ process.on('uncaughtException', (err) => {
   try { logStream.end(); } catch(e) {}
   process.exit(1);
 });
+let shuttingDown = false;
+/**
+ * 优雅关闭（P2-13）：先把话带给所有连着的终端，再关 WS / HTTP / 连接池，最后才退出。
+ *
+ * 直接 process.exit(1) 会让正在用的终端会话凭空消失，用户看到的是「什么都没做就断了」，
+ * 而数据库连接池与 Redis 也没机会正常收尾。给一个 5 秒兜底定时器：收尾自己卡住也不能永远挂着。
+ */
+async function gracefulShutdown(reason, code = 1) {
+  if (shuttingDown) return;
+  shuttingDown = true;
+  console.error(`[Process] 开始优雅关闭: ${reason}`);
+  const forceExit = setTimeout(() => {
+    console.error('[Process] 优雅关闭超时，强制退出');
+    try { cleanupPid(); } catch (e) {}
+    process.exit(code);
+  }, 5000);
+  if (typeof forceExit.unref === 'function') forceExit.unref();
+
+  try {
+    for (const ws of wss.clients) {
+      try { ws.send(JSON.stringify({ type: 'error', data: '服务即将重启，当前会话即将断开' })); } catch (e) {}
+      try { ws.close(1012, 'Server restarting'); } catch (e) {}
+    }
+  } catch (e) { console.warn('[Process] 通知 WebSocket 客户端失败: ' + (e && e.message ? e.message : e)); }
+  try { wss.close(); } catch (e) {}
+  try { server.close(); } catch (e) {}
+  try {
+    const { closePool } = require('./dist/server/db/pool');
+    if (closePool) await closePool();
+  } catch (e) { console.warn('[Process] 关闭数据库连接池失败: ' + (e && e.message ? e.message : e)); }
+  try {
+    const { closeRedis } = require('./dist/server/db/redis');
+    if (closeRedis) await closeRedis();
+  } catch (e) { console.warn('[Process] 关闭 Redis 失败: ' + (e && e.message ? e.message : e)); }
+
+  clearTimeout(forceExit);
+  try { cleanupPid(); } catch (e) {}
+  try { logStream.end(); } catch (e) {}
+  process.exit(code);
+}
+
+// 一条未捕获的 promise 不该掐掉所有正在用的终端会话（P2-13）：默认只记录 + 继续跑。
+// 短时间连续多次（说明真出问题了）才走优雅关闭。
+// AETHEROPS_STRICT_REJECTION=1 恢复旧的立即退出；AETHEROPS_REJECTION_BURST 调阈值。
+const REJECTION_BURST_LIMIT = Number(process.env.AETHEROPS_REJECTION_BURST || 10);
+const REJECTION_WINDOW_MS = 60 * 1000;
+let rejectionCount = 0;
+let rejectionWindowStart = Date.now();
 process.on('unhandledRejection', (err) => {
   console.error('Unhandled rejection:', err);
-  try { cleanupPid(); } catch(e) {}
-  try { logStream.end(); } catch(e) {}
-  process.exit(1);
+  if (process.env.AETHEROPS_STRICT_REJECTION === '1') {
+    void gracefulShutdown('unhandledRejection（严格模式）', 1);
+    return;
+  }
+  const now = Date.now();
+  if (now - rejectionWindowStart > REJECTION_WINDOW_MS) {
+    rejectionWindowStart = now;
+    rejectionCount = 0;
+  }
+  rejectionCount++;
+  if (rejectionCount >= REJECTION_BURST_LIMIT) {
+    void gracefulShutdown(`1 分钟内累计 ${rejectionCount} 次未捕获 rejection`, 1);
+  }
 });

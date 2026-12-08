@@ -101,6 +101,8 @@ import { useI18n } from 'vue-i18n';
 import { startMonitor, stopMonitor, getMonitorBatch, type MonitorAlert } from '@/service/monitor';
 import * as aiService from '@/service/ai';
 import { escapeHtml, sanitizeHtml } from '@/utils/sanitize-html';
+import { prompt } from '@/components/prompt';
+import { sealSecret } from '@/utils/transport-crypto';
 
 const { t, locale } = useI18n();
 
@@ -157,23 +159,66 @@ async function toggleMonitor() {
   }
 }
 
+/** 口令错误最多重试几次：与终端那边同一口径，避免无限弹框 */
+const MAX_PASSWORD_ATTEMPTS = 3;
+/** 同一个错误可能连着来几条，只允许一个弹框在跑 */
+let promptOpening = false;
+/** 明文只留在内存里，出内存前 sealSecret */
+let shellPassword = '';
+let passwordAttempts = 0;
+
 async function startMonitoring() {
   if (!logPath.value.trim()) return;
 
-  try {
-    const res = await startMonitor(
-      props.sessionId,
-      props.connectionId || '',
-      logPath.value.trim(),
-    );
-    monitorId.value = res.monitorId;
-    isMonitoring.value = true;
-    lines.value = [];
-    alerts.value = [];
-    lineCount.value = 0;
-  } catch (e: any) {
-    console.error('Failed to start monitor:', e);
-    lines.value.push(`[ERROR] ${e.message || 'Failed to start monitor'}`);
+  // 口令被拒时收一次口令再重发，最多 MAX_PASSWORD_ATTEMPTS 次
+  for (;;) {
+    try {
+      const res = await startMonitor(
+        props.sessionId,
+        props.connectionId || '',
+        logPath.value.trim(),
+        undefined,
+        shellPassword ? sealSecret(shellPassword) : undefined,
+      );
+      monitorId.value = res.monitorId;
+      isMonitoring.value = true;
+      lines.value = [];
+      alerts.value = [];
+      lineCount.value = 0;
+      return;
+    } catch (e: any) {
+      // 未设置口令不弹框——那是管理员还没配，输什么都没用
+      if (e?.code === 'server_shell_password_not_set') {
+        lines.value.push(`[ERROR] ${t('serverShell.notSet')}`);
+        return;
+      }
+      if (e?.code === 'server_shell_password_required' && passwordAttempts < MAX_PASSWORD_ATTEMPTS && !promptOpening) {
+        promptOpening = true;
+        try {
+          const input = await prompt({
+            title: t('serverShell.title'),
+            message: passwordAttempts === 0 ? t('serverShell.passwordPrompt') : t('serverShell.passwordWrong'),
+            placeholder: t('serverShell.passwordPlaceholder'),
+            inputType: 'password',
+            confirmText: t('common.confirm'),
+            cancelText: t('common.cancel'),
+          });
+          if (input === null) {
+            lines.value.push(`[ERROR] ${t('serverShell.cancelled')}`);
+            return;
+          }
+          shellPassword = input;
+          passwordAttempts++;
+        } finally {
+          promptOpening = false;
+        }
+        continue;
+      }
+      console.error('Failed to start monitor:', e);
+      // request() 抛的是 { ret, msg }，不是 Error：两边都读一下，否则永远只显示兜底文案
+      lines.value.push(`[ERROR] ${e?.msg || e?.message || 'Failed to start monitor'}`);
+      return;
+    }
   }
 }
 

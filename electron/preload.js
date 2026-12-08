@@ -81,9 +81,12 @@ const clip = {
     // 同步读取在 sandbox 下不可用，返回空，粘贴走 readTextAsync
     return '';
   },
-  /** 异步读取剪贴板（通过 IPC） */
-  async readTextAsync() {
-    return ipcRenderer.invoke('clipboard:read');
+  /**
+   * 异步读取剪贴板（通过 IPC）。
+   * 必须带令牌：主进程那头会 resolveUser 校验，没登录读不到内容。
+   */
+  async readTextAsync(token) {
+    return ipcRenderer.invoke('clipboard:read', { token });
   },
 };
 

@@ -1,4 +1,5 @@
 import { Client, type ClientChannel } from 'ssh2';
+import * as crypto from 'crypto';
 import { ConnectionService } from './connection.service';
 import { ConnectionEntity } from '../model/connection.entity';
 import { spawn, type ChildProcess } from 'child_process';
@@ -7,9 +8,16 @@ import * as os from 'os';
 import * as fs from 'fs';
 import * as path from 'path';
 import { shellQuote } from '../utils/shell';
+import {
+  assertLocalReadPath,
+  assertLocalWritePath,
+  assertLocalRemovePath,
+  assertRemoteReadPath,
+  assertRemoteWritePath,
+  assertRemoteRemovePath,
+} from '../utils/security';
 import { stripAnsiEscapes } from '../utils/ansi';
-import { SERVER_SHELL_ERROR, verifyServerShellPassword } from './server-shell.service';
-import { openSecretInput } from '../utils/transport-crypto';
+import { assertServerShellPassword } from './server-shell.service';
 import { listSessionMeta, upsertSessionMeta, deleteSessionMeta } from '../db/repositories/session.repo';
 import {
   PROBE_SCRIPT,
@@ -381,6 +389,22 @@ export class SSHService {
   }
 
   /**
+   * 「默认服务器 Shell」的口令门禁。
+   *
+   * 抽成方法是因为有两条入口会在服务端主机上起 shell：虚拟连接 `__local__`，
+   * 以及库里历史遗留的 `type='local'` 行。两条必须过同一道门，
+   * 否则旧数据就是一条现成的绕过路径。
+   *
+   * 校验必须发生在任何进程创建之前——先给口令再开机，不能反过来。
+   * 口令在链路上是密文（前端 src/utils/transport-crypto.ts），先解开再比对。
+   */
+  private async requireServerShellPassword(options?: { serverShellPassword?: string }): Promise<void> {
+    // 判定与错误码在 server-shell.service 里只写一份：本地日志监控也走同一个门禁，
+    // 两处各写一遍迟早会分叉（这正是 P1-7 出现的原因）。
+    await assertServerShellPassword(options?.serverShellPassword);
+  }
+
+  /**
    * 创建会话（自动判断 SSH 或默认服务器 Shell）
    */
   async createSession(sessionId: string, connectionId: string, cols: number = 80, rows: number = 24, name?: string, onLog?: (msg: string) => void, ownerId: string = '', options?: { serverShellPassword?: string; clearScreen?: boolean }): Promise<TerminalSession> {
@@ -399,27 +423,7 @@ export class SSHService {
 
     // 默认服务器 Shell 使用特殊 connectionId
     if (connectionId === '__local__') {
-      // 门禁：这个终端开在服务端主机上，口令由管理员在账号管理页设置。
-      // 校验放在建会话之前、任何进程创建之前——先给口令再开机，不能反过来。
-      // 口令在链路上是密文（前端 src/utils/transport-crypto.ts），先解开再比对。
-      let shellPassword = '';
-      try {
-        shellPassword = openSecretInput(options?.serverShellPassword, 'serverShellPassword');
-      } catch (e: any) {
-        const err: any = new Error(e?.message || '口令必须以密文传输');
-        err.code = e?.code || 'cipher_invalid';
-        throw err;
-      }
-      const verdict = await verifyServerShellPassword(shellPassword);
-      if (verdict !== 'ok') {
-        const err: any = new Error(
-          verdict === 'not_set'
-            ? '管理员尚未设置「默认服务器 Shell」口令，请在账号管理中设置后再打开'
-            : '「默认服务器 Shell」口令不正确',
-        );
-        err.code = verdict === 'not_set' ? SERVER_SHELL_ERROR.NOT_SET : SERVER_SHELL_ERROR.REQUIRED;
-        throw err;
-      }
+      await this.requireServerShellPassword(options);
       const localConn: ConnectionEntity = {
         id: '__local__',
         name: name || '默认服务器 Shell',
@@ -457,6 +461,9 @@ export class SSHService {
 
     let session: TerminalSession;
     if (connection.type === 'local') {
+      // 库里历史遗留的 type='local' 行（新建/编辑已不再接受该类型，见 connection.repo.ts）。
+      // 它同样是在服务端主机上起 shell，必须过同一道口令门禁，否则旧数据就是现成的绕过口。
+      await this.requireServerShellPassword(options);
       session = await this.createLocalSession(sessionId, connectionId, connection, cols, rows, name, onLog, options?.clearScreen !== false);
     } else {
       session = await this.createSSHSession(sessionId, connectionId, connection, cols, rows, name, onLog);
@@ -498,7 +505,7 @@ export class SSHService {
     return new Promise<TerminalSession>((resolve, reject) => {
       try {
         const sessionName = name || connection.name || '默认服务器 Shell';
-        const shell = connection.shell || this.getDefaultShell();
+        const shell = this.resolveLocalShell(connection);
         const homeDir = os.homedir();
         log(`启动默认服务器 Shell: ${shell}`);
 
@@ -690,6 +697,33 @@ export class SSHService {
   }
 
   /**
+   * 允许作为「默认服务器 Shell」启动的可执行文件。
+   *
+   * 只放系统自带的交互式 shell：connection.shell 是用户可提交的字段，
+   * 不限制就等于「填一个 /usr/bin/python3 就能把服务端主机的解释器起起来」。
+   */
+  private static readonly LOCAL_SHELL_ALLOWLIST = new Set([
+    '/bin/sh', '/bin/bash', '/bin/zsh', '/bin/dash', '/bin/ksh', '/bin/fish',
+    '/usr/bin/sh', '/usr/bin/bash', '/usr/bin/zsh', '/usr/bin/dash', '/usr/bin/ksh', '/usr/bin/fish',
+    'powershell.exe', 'pwsh.exe', 'cmd.exe', 'powershell', 'pwsh', 'cmd',
+  ]);
+
+  /**
+   * 解析本地会话要启动的 shell。
+   *
+   * 没填就退回服务端自己配置的默认 shell（那是可信配置，不参与白名单）；
+   * 填了就必须在白名单里，否则宁可报错也不能 spawn 任意可执行文件。
+   */
+  private resolveLocalShell(connection: ConnectionEntity): string {
+    const requested = (connection.shell || '').trim();
+    if (!requested) return this.getDefaultShell();
+    if (!SSHService.LOCAL_SHELL_ALLOWLIST.has(requested.toLowerCase())) {
+      throw new Error(`不允许的 Shell：${requested}（仅支持系统自带 shell）`);
+    }
+    return requested;
+  }
+
+  /**
    * 获取默认 Shell
    */
   private getDefaultShell(): string {
@@ -710,24 +744,53 @@ export class SSHService {
   }
 
   /**
-   * 构建干净的 Shell 环境变量
-   * 过滤掉 Node.js / npm / pnpm 相关变量，避免子 shell 出现 nvm 等工具警告
+   * 构建子 shell 的环境变量。
+   *
+   * 关键约束：绝不能把进程里的密钥带进子 shell。终端是用户可交互的，
+   * 敲一句 `env` 就能把 AETHEROPS_DB_PASSWORD / AETHEROPS_REDIS_PASSWORD /
+   * AETHEROPS_ALERTS_WEBHOOK_SECRET / AETHEROPS_LAUNCH_TOKEN 全部打出来。
+   *
+   * 用黑名单而不是白名单：Windows 上 shell 依赖的系统变量太多
+   * （SystemRoot / PATHEXT / PSModulePath / ProgramFiles / APPDATA ...），
+   * 白名单漏一个就是「终端能开但命令全废」，而黑名单漏一个才是安全问题——
+   * 宁可多拦一个，也不能把密钥放进终端。
    */
   private buildShellEnv(cols: number, rows: number): Record<string, string> {
     const skipPrefixes = [
       'npm_', 'NPM_', 'pnpm_', 'PNPM_',
       'NODE_', 'node_',
+      // 应用自身的配置与密钥一律不进子 shell：子 shell 不需要它们，泄露的却全是凭据
+      'AETHEROPS_',
     ];
     const skipExact = new Set([
       'INIT_CWD', 'PWD',
+      // 名字里不带 PASSWORD / SECRET 但同样是凭据的
+      'MYSQL_PWD', 'PGPWD',
     ]);
+    // 名字里带这些片段的也拦掉：第三方服务注入的凭据同样不该从终端泄露
+    const skipFragments = [
+      'PASSWORD', 'PASSWD', 'SECRET', 'TOKEN', 'BEARER', 'CREDENTIAL',
+      'APIKEY', 'API_KEY', 'PRIVATE_KEY', 'ACCESS_KEY', 'ENCRYPTION_KEY',
+    ];
 
     const env: Record<string, string> = {};
+    const dropped: string[] = [];
     for (const [key, value] of Object.entries(process.env)) {
       if (value === undefined) continue;
       if (skipExact.has(key)) continue;
       if (skipPrefixes.some(p => key.startsWith(p))) continue;
+      const upper = key.toUpperCase();
+      if (skipFragments.some(f => upper.includes(f))) {
+        dropped.push(key);
+        continue;
+      }
       env[key] = value;
+    }
+
+    // 只记变量名、不记值：这条日志是给人核对「漏了什么」的，
+    // 带上值就等于把密钥写进 server.log 了。
+    if (dropped.length) {
+      console.log(`[SSH] 子 shell 环境已剔除 ${dropped.length} 个敏感变量: ${dropped.join(', ')}`);
     }
 
     // 设置终端必要变量
@@ -2202,13 +2265,10 @@ export class SSHService {
     const session = this.sessions.get(sessionId);
     if (!session) throw new Error('Session not found: ' + sessionId);
 
-    // 本地会话：直接写文件
+    // 本地会话：直接写文件。路径必须先过闸门（拦应用数据目录与文件系统根），
+    // 相对路径沿用旧行为按 process.cwd() 解析。
     if (session.type === 'local') {
-      let fullPath = remotePath;
-      if (!remotePath.startsWith('/')) {
-        const cwd = process.cwd();
-        fullPath = path.resolve(cwd, remotePath);
-      }
+      const fullPath = assertLocalWritePath(remotePath);
       const buf = Buffer.isBuffer(fileBuffer) ? fileBuffer : Buffer.from(fileBuffer);
       await fs.promises.writeFile(fullPath, buf);
       console.log(`[SSH] Local upload: ${buf.length} bytes -> ${fullPath}`);
@@ -2327,9 +2387,15 @@ export class SSHService {
           return;
         }
 
-        // 权限不足 → fallback: 写入 /tmp 再用 shell mv
+        // 权限不足 → fallback: 写入远端临时文件再用 shell mv（同用户，不提权）
+        //
+        // 只做「同用户」的 mv：目录可写但文件本身不归你时，SFTP 的 open('w') 会失败，
+        // 而 rename 只要求目录写权限，所以 mv 能成。
+        // 绝不自动 sudo —— 那等于把「上传」变成「静默提权」，sudo 的失败信息还会顺带泄露 sudoers 状态；
+        // 权限不够就明确报错，让用户自己决定怎么处理。
         if (err.message.includes('Permission denied') || err.message.includes('permission')) {
-          const tmpPath = `/tmp/.aetherops_upload_${Date.now()}`;
+          // 临时名必须不可预测：/tmp 是全局可写目录，可预测的名字会被别人先建一个软链抢注
+          const tmpPath = `/tmp/.aetherops_upload_${crypto.randomBytes(16).toString('hex')}`;
           console.log(`[SSH] Permission denied on ${fullPath}, falling back to ${tmpPath} + mv`);
 
           doSftpWrite(tmpPath, async (tmpErr) => {
@@ -2355,20 +2421,12 @@ export class SSHService {
                 return;
               }
 
-              // mv 失败，尝试 sudo mv
-              console.log(`[SSH] mv failed, trying sudo mv...`);
-              const sudoMarker = `__AetherOps_SUDO_${Date.now()}__`;
-              const sudoCaptureP = this.captureOutput(sessionId, 5000);
-              this.writeData(sessionId, `sudo mv -f ${shellQuote(tmpPath)} ${shellQuote(fullPath)} && echo ${sudoMarker}:OK || echo ${sudoMarker}:FAIL\r`);
-              const sudoOutput = await sudoCaptureP;
-              console.log(`[SSH] sudo mv output: ${JSON.stringify(sudoOutput.substring(0, 200))}`);
-
-              if (sudoOutput.includes(`${sudoMarker}:OK`)) {
-                console.log(`[SSH] SFTP upload via sudo mv: ${fullPath} (${fileBuffer.length} bytes)`);
-                finish(null, fileBuffer.length);
-              } else {
-                finish(new Error(`Upload failed: cannot write to ${fullPath}`));
-              }
+              // mv 失败：把临时文件收掉，别在 /tmp 里留垃圾
+              this.writeData(sessionId, `rm -f ${shellQuote(tmpPath)}\r`);
+              finish(new Error(
+                `上传失败：当前账号无权写入 ${fullPath}。`
+                + '请确认目录权限，或改用有权限的账号登录后重试（不会自动提权）',
+              ));
             } catch (mvErr: any) {
               finish(new Error('Shell mv failed: ' + mvErr.message));
             }
@@ -2512,10 +2570,13 @@ export class SSHService {
     if (!session) throw new Error('Session not found: ' + sessionId);
 
     if (session.type === 'ssh' && session.client) {
-      return this.listViaSftp(sessionId, remotePath);
+      // 空路径沿用旧默认（根目录）。远端分支此前完全没有路径校验：SFTP 读的是别人机器上的
+      // 东西，而前端 / AI 的路径来源可能已被污染，所以与本地分支一样先过闸门。
+      return this.listViaSftp(sessionId, assertRemoteReadPath(remotePath || '/'));
     }
     if (session.type === 'local') {
-      return this.listViaLocal(remotePath);
+      // 空路径沿用旧默认（家目录），但家目录以外的东西一律要过闸门
+      return this.listViaLocal(assertLocalReadPath(remotePath || process.env.HOME || os.homedir()));
     }
     throw new Error('File management is only supported for SSH / local sessions');
   }
@@ -2527,14 +2588,15 @@ export class SSHService {
     const session = this.sessions.get(sessionId);
     if (!session) throw new Error('Session not found: ' + sessionId);
     if (session.type === 'ssh' && session.client) {
+      const target = assertRemoteWritePath(remotePath);
       const sftp = await this.getSftp(sessionId);
       await new Promise<void>((resolve, reject) => {
-        sftp.mkdir(remotePath, (err: Error | undefined) => err ? reject(err) : resolve());
+        sftp.mkdir(target, (err: Error | undefined) => err ? reject(err) : resolve());
       });
       return;
     }
     if (session.type === 'local') {
-      await fs.promises.mkdir(remotePath, { recursive: true });
+      await fs.promises.mkdir(assertLocalWritePath(remotePath), { recursive: true });
       return;
     }
     throw new Error('File management is only supported for SSH / local sessions');
@@ -2548,11 +2610,13 @@ export class SSHService {
     if (!session) throw new Error('Session not found: ' + sessionId);
     if (session.type === 'ssh' && session.client) {
       const sftp = await this.getSftp(sessionId);
-      await this.removeRecursive(sftp, remotePath);
+      // 递归删除没有撤销键：远端文件系统根与顶层目录一律拒绝（与本地分支同一口径）
+      await this.removeRecursive(sftp, assertRemoteRemovePath(remotePath));
       return;
     }
     if (session.type === 'local') {
-      await fs.promises.rm(remotePath, { recursive: true, force: true });
+      // 递归删除没有撤销键：顶层目录 / 家目录 / 系统目录树 / 应用数据目录一律拒绝
+      await fs.promises.rm(assertLocalRemovePath(remotePath), { recursive: true, force: true });
       return;
     }
     throw new Error('File management is only supported for SSH / local sessions');
@@ -2565,14 +2629,18 @@ export class SSHService {
     const session = this.sessions.get(sessionId);
     if (!session) throw new Error('Session not found: ' + sessionId);
     if (session.type === 'ssh' && session.client) {
+      const from = assertRemoteWritePath(oldPath);
+      const to = assertRemoteWritePath(newPath);
       const sftp = await this.getSftp(sessionId);
       await new Promise<void>((resolve, reject) => {
-        sftp.rename(oldPath, newPath, (err: Error | undefined) => err ? reject(err) : resolve());
+        sftp.rename(from, to, (err: Error | undefined) => err ? reject(err) : resolve());
       });
       return;
     }
     if (session.type === 'local') {
-      await fs.promises.rename(oldPath, newPath);
+      const from = assertLocalWritePath(oldPath);
+      const to = assertLocalWritePath(newPath);
+      await fs.promises.rename(from, to);
       return;
     }
     throw new Error('File management is only supported for SSH / local sessions');
@@ -2588,29 +2656,31 @@ export class SSHService {
     const MAX_DOWNLOAD_SIZE = 200 * 1024 * 1024; // 200MB
 
     if (session.type === 'ssh' && session.client) {
+      const target = assertRemoteReadPath(remotePath);
       const sftp = await this.getSftp(sessionId);
       // 预检查文件大小，防止大文件 OOM
       const stat = await new Promise<any>((resolve, reject) => {
-        sftp.stat(remotePath, (err: Error | undefined, attrs: any) => err ? reject(err) : resolve(attrs));
+        sftp.stat(target, (err: Error | undefined, attrs: any) => err ? reject(err) : resolve(attrs));
       }).catch(() => null);
       if (stat && typeof stat.size === 'number' && stat.size > MAX_DOWNLOAD_SIZE) {
         throw new Error(`文件过大 (${(stat.size / 1024 / 1024).toFixed(1)}MB)，超过 200MB 限制，请使用终端 scp/sz 下载`);
       }
       return new Promise<Buffer>((resolve, reject) => {
         const chunks: Buffer[] = [];
-        const stream = sftp.createReadStream(remotePath);
+        const stream = sftp.createReadStream(target);
         stream.on('data', (c: Buffer) => chunks.push(Buffer.isBuffer(c) ? c : Buffer.from(c)));
         stream.on('end', () => resolve(Buffer.concat(chunks)));
         stream.on('error', (e: Error) => reject(e));
       });
     }
     if (session.type === 'local') {
+      const localPath = assertLocalReadPath(remotePath);
       // 预检查本地文件大小
-      const localStat = await fs.promises.stat(remotePath).catch(() => null);
+      const localStat = await fs.promises.stat(localPath).catch(() => null);
       if (localStat && localStat.size > MAX_DOWNLOAD_SIZE) {
         throw new Error(`文件过大 (${(localStat.size / 1024 / 1024).toFixed(1)}MB)，超过 200MB 限制，请使用终端 scp/sz 下载`);
       }
-      return fs.promises.readFile(remotePath);
+      return fs.promises.readFile(localPath);
     }
     throw new Error('File management is only supported for SSH / local sessions');
   }
@@ -2632,9 +2702,12 @@ export class SSHService {
     const limit = Math.max(1, Math.min(maxBytes, 1024 * 1024));
 
     if (session.type === 'ssh' && session.client) {
+      // AI 侧已先过 assertReadablePath，这里再收一次口：readFileHead 是公开方法，
+      // 任何调用者（包括未来的新工具）都不该绕过凭据类路径的闸门。重复校验是幂等的。
+      const target = assertRemoteReadPath(remotePath);
       const sftp = await this.getSftp(sessionId);
       const stat = await new Promise<any>((resolve, reject) => {
-        sftp.stat(remotePath, (err: Error | undefined, attrs: any) => err ? reject(err) : resolve(attrs));
+        sftp.stat(target, (err: Error | undefined, attrs: any) => err ? reject(err) : resolve(attrs));
       });
       if (typeof stat?.isDirectory === 'function' && stat.isDirectory()) {
         throw new Error('Not a regular file (it is a directory)');
@@ -2643,7 +2716,7 @@ export class SSHService {
       if (size === 0) return { text: '', bytes: 0, size: 0, truncated: false };
       const buf = await new Promise<Buffer>((resolve, reject) => {
         const chunks: Buffer[] = [];
-        const stream = sftp.createReadStream(remotePath, { start: 0, end: Math.min(size, limit) - 1 });
+        const stream = sftp.createReadStream(target, { start: 0, end: Math.min(size, limit) - 1 });
         stream.on('data', (c: Buffer) => chunks.push(Buffer.isBuffer(c) ? c : Buffer.from(c)));
         stream.on('end', () => resolve(Buffer.concat(chunks)));
         stream.on('error', (e: Error) => reject(e));
@@ -2657,11 +2730,12 @@ export class SSHService {
     }
 
     if (session.type === 'local') {
-      const stat = await fs.promises.stat(remotePath);
+      const localPath = assertLocalReadPath(remotePath);
+      const stat = await fs.promises.stat(localPath);
       if (!stat.isFile()) throw new Error('Not a regular file');
       const size = stat.size;
       const length = Math.min(size, limit);
-      const handle = await fs.promises.open(remotePath, 'r');
+      const handle = await fs.promises.open(localPath, 'r');
       try {
         const buf = Buffer.alloc(length);
         const { bytesRead } = await handle.read(buf, 0, length, 0);

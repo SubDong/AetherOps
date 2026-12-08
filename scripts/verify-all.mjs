@@ -37,6 +37,7 @@ const SUITES = [
   { id: 'p4-fingerprints', file: 'verify-p4-fingerprints.mjs', db: true, note: 'P4：错误指纹' },
   { id: 'p5-alerts', file: 'verify-p5-alerts.mjs', db: true, note: 'P5：告警实体化' },
   { id: 'p6-collab', file: 'verify-p6-collab.mjs', db: true, note: 'P6：协同 + 复用' },
+  { id: 'owner-tables', file: 'verify-owner-tables.mjs', db: true, note: '删号清理：带 owner_id 的表必须都在 OWNER_TABLES 里' },
 ];
 
 const argv = process.argv.slice(2);

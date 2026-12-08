@@ -38,7 +38,8 @@ export async function request<T = any>(url: string, data?: any, option?: AxiosRe
     if (!res || res instanceof Array) return res as T;
     if (typeof res !== 'object') return res as T;
     if (res.status !== 200) {
-        throw { ret: res.status, msg: res.data?.msg || res.statusText };
+        // code 一并带上：部分失败需要前端按机器可读分支处理（如口令门禁要弹输入框）
+        throw { ret: res.status, msg: res.data?.msg || res.statusText, code: res.data?.code };
     }
     return res.data as T;
 }

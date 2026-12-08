@@ -1,8 +1,11 @@
+// BUTTON 不在白名单：AI 会把终端输出、远端文件、日志内容读进回复，这些内容可能被攻击者控制。
+// 伪造的「运行」按钮必须在这一层就被剥成纯文本 —— 真正的按钮由渲染器在 sanitize 之后自己拼。
 const ALLOWED_TAGS = new Set([
-  'A', 'BR', 'BUTTON', 'CODE', 'EM', 'H2', 'H3', 'H4', 'I', 'LI', 'OL', 'PRE', 'SPAN', 'STRONG', 'TABLE', 'TBODY', 'TD', 'TH', 'THEAD', 'TR', 'UL',
+  'A', 'BR', 'CODE', 'EM', 'H2', 'H3', 'H4', 'I', 'LI', 'OL', 'PRE', 'SPAN', 'STRONG', 'TABLE', 'TBODY', 'TD', 'TH', 'THEAD', 'TR', 'UL',
 ]);
 
-const GLOBAL_ALLOWED_ATTRS = new Set(['class', 'title', 'data-action', 'aria-label']);
+// data-action 同样不放行：它就是「点了会执行」的那根引信
+const GLOBAL_ALLOWED_ATTRS = new Set(['class', 'title', 'aria-label']);
 const URL_ATTRS = new Set(['href']);
 
 function isSafeUrl(value: string): boolean {
@@ -54,7 +57,9 @@ export function sanitizeHtml(input: string): string {
             }
             continue;
           }
-          if (!GLOBAL_ALLOWED_ATTRS.has(name) && name !== 'target' && name !== 'rel') {
+          // target / rel 只对 <a> 有意义；放到别的元素上就是给伪造 UI 留的遮羞布
+          if (el.tagName === 'A' && (name === 'target' || name === 'rel')) continue;
+          if (!GLOBAL_ALLOWED_ATTRS.has(name)) {
             el.removeAttribute(attr.name);
           }
         }

@@ -12,6 +12,7 @@
  * 非 VSCode（桌面 Electron / 浏览器）环境回落原有实现，行为不变。
  */
 import { isVscodeThemeHost } from './vscode-theme';
+import { getToken } from './auth';
 
 /** 运行在 VSCode WebView 的跨源 iframe 中（且无 Electron preload） */
 export function isVscodeWebviewRuntime(): boolean {
@@ -149,7 +150,8 @@ export async function readClipboard(): Promise<string> {
     try {
       let text = clip.readText();
       if (!text && clip.readTextAsync) {
-        text = await clip.readTextAsync();
+        // 主进程会验令牌（剪贴板里常有口令），没登录就返回空
+        text = await clip.readTextAsync(getToken());
       }
       return text || '';
     } catch {

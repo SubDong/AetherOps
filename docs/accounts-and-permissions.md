@@ -132,6 +132,12 @@ Passwords on all of these endpoints are **ciphertext**, see [Transport encryptio
   than dropped, and every `sessionId` in a message is owner-checked — except `create`.
 - Deleting an account (admin action) revokes its token, **purges owner-scoped rows** and removes the
   user record. There is no soft delete or recycle bin for accounts, so it is irreversible.
+- **The Electron desktop IPC auth result is cached for 15 seconds** (`AUTH_CACHE_MS` in
+  `electron/main.js`, keyed by window): terminal input arrives several times per second and
+  authenticating every message is too expensive. The price is that **kicking a user or revoking a
+  permission can take up to 15 seconds to bite on the desktop**, while the web and VS Code hosts take
+  effect immediately. That is a deliberate trade-off, not a defect; if you need someone cut off at
+  once, restart their client as well.
 
 ## Read-only watch tokens
 
@@ -227,7 +233,7 @@ supported**:
 | `password` | `/oauth/token`, `/api/auth/login`, `/api/auth/register`, `/api/users/create` |
 | `oldPassword` / `newPassword` | `/api/auth/changePassword` |
 | `password` | `/api/system/setServerShellPassword` |
-| `serverShellPassword` | the terminal WebSocket `create` / `reconnect` messages |
+| `serverShellPassword` | the terminal WebSocket `create` / `reconnect` messages, `/api/monitor/start` (monitoring local logs) |
 | `password` (the server-generated one, in **responses**) | `/api/users/create`, `/api/users/resetPassword` |
 
 - AES-256-GCM with key = `SHA-256("aetherOps_ms")`. Every encryption uses a fresh random IV, the wire format

@@ -118,6 +118,10 @@ JSON 业务路由**只接受 POST**：`app.use('/api/')` 里处理 `POST`，其�
   校验 —— 只有 `create` 例外。
 - 删除账号（管理员操作）会吊销其令牌、**清理该归属下的所有数据行**并删除用户记录。账号没有软删除也没有
   回收站，因此这个操作不可逆。
+- **Electron 桌面端的 IPC 鉴权有 15 秒缓存**（`electron/main.js` 的 `AUTH_CACHE_MS`，按窗口缓存）：终端输入
+  每秒好几条，每条都验一次太贵，所以按 sender 缓存 15 秒。代价是**管理员踢人 / 收回权限在桌面端最多延迟
+  15 秒生效**，而 Web / VSCode 宿主是立即生效。这是刻意的取舍，不是缺陷；需要「立刻断掉某个人」时，
+  桌面端要连同重启客户端一起做。
 
 ## 只读监控令牌
 
@@ -199,7 +203,7 @@ POST /api/watch/overview          → 唯一的只读数据入口：告警计数
 | `password` | `/oauth/token`、`/api/auth/login`、`/api/auth/register`、`/api/users/create` |
 | `oldPassword` / `newPassword` | `/api/auth/changePassword` |
 | `password` | `/api/system/setServerShellPassword` |
-| `serverShellPassword` | 终端 WebSocket 的 `create` / `reconnect` 消息 |
+| `serverShellPassword` | 终端 WebSocket 的 `create` / `reconnect` 消息、`/api/monitor/start`（监控本机日志） |
 | `password`（**响应**里服务端生成的那个） | `/api/users/create`、`/api/users/resetPassword` |
 
 - 算法 AES-256-GCM，密钥 = `SHA-256("aetherOps_ms")`。每次加密都用随机 IV，密文形如

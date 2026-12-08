@@ -30,8 +30,21 @@ export interface MonitorInfo {
   running: boolean;
 }
 
-export function startMonitor(sessionId: string, connectionId: string, logPath: string, pattern?: string) {
-  return request('/api/monitor/start', { sessionId, connectionId, logPath, pattern }).then(unwrap<{ monitorId: string }>);
+/**
+ * 启动监控。
+ *
+ * serverShellPassword 必须是密文（sealSecret 的产物）：监控本机日志读的是服务端主机上的文件，
+ * 与开「默认服务器 Shell」是同一道口令门禁，明文上传会被服务端直接拒收。
+ */
+export function startMonitor(
+  sessionId: string,
+  connectionId: string,
+  logPath: string,
+  pattern?: string,
+  serverShellPassword?: string,
+) {
+  return request('/api/monitor/start', { sessionId, connectionId, logPath, pattern, serverShellPassword })
+    .then(unwrap<{ monitorId: string }>);
 }
 
 export function stopMonitor(monitorId: string) {

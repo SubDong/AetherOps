@@ -11,6 +11,7 @@ import {
   updateUser,
   deleteUserRow,
   purgeOwnerData,
+  deleteUserAndData,
   touchLogin,
   type UserUpdate,
 } from '../db/repositories/user.repo';
@@ -187,6 +188,16 @@ export interface AuthenticateOptions {
 /**
  * 校验令牌并滑动续期。
  * 返回 null 表示令牌无效；调用方据此回 401。
+ *
+ * 会话令牌除了读令牌存储，还会回查一次 users 行（主键查询）：payload 是登录那一刻的快照，
+ * 而「能不能用」的真相在那一行上。删号、禁用、改权限必须立刻生效，不能等 Redis 里那枚令牌
+ * 自然过期（默认 7200s）。
+ *
+ * kickUser 仍是第一道防线（它清令牌存储），这里是兜底 —— 两者不在同一个事务里，
+ * Redis 抖动时 kick 失败不该让一个已删 / 已禁用的账号继续按旧权限读写。
+ *
+ * 代价与取舍：每个请求多一次主键查询；查库抛错按「不通过」处理（不吞异常，
+ * 交给宿主记日志后回 401）—— 查不到账号状态就放行，等于把这次加固变成「数据库挂了就不校验」。
  */
 export async function authenticate(token: string, options: AuthenticateOptions = {}): Promise<TokenPayload | null> {
   if (!token) return null;
@@ -210,8 +221,28 @@ export async function authenticate(token: string, options: AuthenticateOptions =
     return null;
   }
 
+  // 回查账号：存在性与状态以库为准。pending 刻意放行 —— 登录后要靠它显示「等待授权」界面，
+  // 它权限位全关、业务接口照旧 403；disabled 与「账号已删」一律拒绝。
+  const user = await findUserById(payload.userId);
+  if (!user || user.status === 'disabled') {
+    // 顺手清掉这枚已经没意义的令牌，避免后续每个请求都白跑一次主键查询。
+    // 传 userId 是为了让 remove 走「索引仍指向本令牌才删」那套原子判断，
+    // 不会把别人重新登录后的新令牌索引误删。
+    await store.remove(tokenHash, payload.userId || null);
+    return null;
+  }
+
+  // 用库里的最新值覆盖快照：管理员改过的 role / 权限位 / 显示名立刻对存量会话生效，
+  // 不再依赖「改权限时一定记得 kick」。
+  payload.username = user.username;
+  payload.displayName = user.displayName;
+  payload.role = user.role;
+  payload.status = user.status;
+  payload.permissions = user.permissions;
+
   // TTL 低于阈值则续到满；不吞异常，失败就让上层 500——
   // 续期都失败的存储不该被当成「鉴权通过」继续放行。
+  // 续期排在回查之后：已经失效的账号不该靠一次请求把令牌再续两小时。
   await store.renew(tokenHash, payload.userId, tokenRenewThresholdSeconds(), tokenTtlSeconds());
 
   return payload;
@@ -586,8 +617,8 @@ export async function deleteUserByAdmin(targetId: string): Promise<void> {
     throw new AuthError('invalid_request', '这是最后一个可用的管理员，不能删除', 409);
   }
   await kickUser(targetId);
-  await purgeOwnerData(targetId);
-  await deleteUserRow(targetId);
+  // 清数据与删账号行在同一个事务里（P2-6）：分两步时中间失败会留下「数据没了但账号还在」的空壳
+  await deleteUserAndData(targetId);
 }
 
 /* ------------------------------------------------------------------ */

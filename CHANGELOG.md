@@ -109,6 +109,195 @@ predates one — that you run.
   the blocking call has not returned while the card is pending, approving continues the same call, a denied
   command returns `NOT_EXECUTED`, and with one command waiting on approval a second one in the same chat has
   not written to the terminal yet.
+- **A local terminal can no longer be opened without the server-shell password, and the gate is one
+  implementation instead of two copies.** A connection submitted as `{type:'local', shell:'/bin/bash'}` used to
+  hand any account a shell on the host running AetherOps with no password at all — the gate only guarded
+  `__local__`. `toRow` no longer accepts a client-supplied `type` (rows are always `ssh`), the service layer
+  refuses `local` on both add and update with a readable error, and the session layer sends `__local__` *and*
+  the `type='local'` rows left behind by earlier versions through `requireServerShellPassword()` before any
+  process is created. `connection.shell` resolves against an allowlist (the usual shells by short name and
+  under `/usr/bin/*`, plus `powershell.exe` / `pwsh.exe` / `cmd.exe` and their short names), so
+  `/usr/bin/python3` is refused rather than spawned. The second route to the same hole — log monitoring's local
+  `tail`, which never checked the password — now calls the shared `assertServerShellPassword()` in
+  `server/service/server-shell.service.ts`, and the panel branches on the returned `code` (`not_set` → tell
+  the user to ask an administrator, `required` → ask again, up to three times). An upload that hits
+  `Permission denied` no longer retries with `sudo mv`: it falls back to a same-user `mv` only, the temporary
+  name is 128 bits of `crypto.randomBytes` instead of `/tmp/.aetherops_upload_${Date.now()}`, and a failed
+  move removes the temporary file and says what to check. **Boundary:** a legacy `local` row whose `shell` is
+  an absolute path outside the allowlist (say `…\WindowsPowerShell\v1.0\powershell.exe`) now fails with
+  "shell not allowed" until the field is cleared or shortened; the gate is defence in depth, not a permission
+  boundary — anyone who can open a local terminal can already `cat` and `rm` whatever they like.
+- **File operations go through path gates, and the sensitive-path matcher no longer guesses from substrings.**
+  The seven local-session file branches called `fs` with no check at all — arbitrary read, write and recursive
+  delete — and the SSH / SFTP branches were just as open. Reads now refuse the application data directory
+  (`connections.key`, `ai-config.key`, `config.json`, `aetherops.db`) and credential paths; writes, `mkdir` and
+  `rename` additionally refuse the filesystem root and the system trees (`/bin` `/boot` `/dev` `/etc` `/lib*`
+  `/proc` `/run` `/sbin` `/sys` `/usr`, and `Windows` / `Program Files*` / `ProgramData` / `Recovery` on
+  Windows); removal adds top-level directories, the home directory itself and `/var` / `C:\Users`. Both the
+  literal path and its `realpath` are checked, and the checked path is what the `fs` call then uses, so a
+  junction or symlink cannot be used to slip past. Remote paths get the same three tiers with their own rules
+  (must start with `/`, `..` segments refused outright rather than silently normalised, no shell-metacharacter
+  filtering because SFTP never reaches a shell). `isSensitiveReadPath` switched from `includes` to path-segment
+  matching: `/dev/null` is refused while `/home/dev/notes.txt` is not, `id_rsa.bak` is refused while
+  `my.keyboard.log` is not, and `.aws` / `.kube` are refused as whole subtrees. **Boundary:** remote *writes*
+  deliberately do not refuse credential paths — appending to `~/.ssh/authorized_keys` and rotating `server.key`
+  are ordinary operations that a terminal user can already perform; the upload path is untouched because it
+  composes a relative path against the remote shell's cwd.
+- **A child shell no longer inherits the application's secrets.** `buildShellEnv` passed the whole
+  `process.env` down, so `env` in a terminal printed `AETHEROPS_DB_PASSWORD`, `AETHEROPS_REDIS_PASSWORD`,
+  `AETHEROPS_ALERTS_WEBHOOK_SECRET` and `AETHEROPS_LAUNCH_TOKEN`. Variables are now dropped when their name
+  starts with `AETHEROPS_`, when it is exactly `MYSQL_PWD` / `PGPWD`, or when it contains `PASSWORD` `PASSWD`
+  `SECRET` `TOKEN` `BEARER` `CREDENTIAL` `APIKEY` `API_KEY` `PRIVATE_KEY` `ACCESS_KEY` `ENCRYPTION_KEY`; only
+  the *names* of what was dropped are logged. **Boundary:** a blacklist rather than the allowlist the review
+  preferred — a Windows shell needs `SystemRoot`, `PATHEXT`, `PSModulePath`, `ProgramFiles`, `APPDATA` and
+  more, where one omission breaks every command, while one omission here is a security gap.
+- **Terminal traffic is no longer written to disk, and a chunked upload belongs to the account that started
+  it.** `server.js` logged every raw WebSocket frame, so `mysql -p` / `sudo` passwords and key material
+  typed into a terminal sat in `server.log` in the clear; the raw-frame log is gone and only `type` +
+  `sessionId` remain. `pendingUploads` was a global map keyed by a client-chosen `uploadId` with no ownership
+  check, no TTL and no cap — one account could finish another account's upload and write to its host, and
+  abandoned uploads leaked. Entries now carry `ownerId`, `takeOwnUpload()` treats somebody else's id as
+  non-existent, entries expire after five minutes, an account may hold three at a time, a disconnect releases
+  what that socket had open, and `end` re-checks the target session's owner before writing.
+  **Boundary:** expiry is swept on entry to `start` / `chunk` / `end` rather than by a timer, which is enough
+  under normal traffic; already-written history in `logs/` and `~/.aetherops/server.log` is not cleaned up.
+- **A damaged encryption key now stops the process instead of destroying every stored credential.** The
+  key-loading fallback chain `unlink`ed and recreated the key file when it could not read it — invalidating
+  every `enc:v1:` value in the database — and finally fell back to `sha256(hostname:homedir:aetherops)`, a
+  key anyone can compute. `server/utils/secret-key.ts` (new) is shared by `connections.key` and
+  `ai-config.key`: a readable primary key is used and a `<name>.backup` written if missing; an unreadable
+  primary recovers from that backup; two missing files means first start, so a key is generated with its
+  backup; and a file that exists but cannot be read throws with instructions instead of being replaced. The
+  only self-healing left is one `chmod 0600` retry. Start-up decrypts one stored credential as a check and
+  logs an error if it fails. **Boundary:** an empty or wrongly-permissioned key file used to be silently
+  regenerated, and now refuses to start — a deliberate fail-fast; the check covers the connections table
+  only, since an AI key that fails to decrypt already warns.
+- **The AI command gate judges every segment, so a newline can no longer hide `rm -rf /`.** Every risk rule
+  was anchored `(?:^|[;&|(]\s*)` on a pattern without the `m` flag, and normalisation folded `\s+` into a
+  single space — so a command on a second line was classified `safe` (`echo ok\nrm -rf /` measured SAFE).
+  `assessDangerousCommand` now splits the command into segments (quoted text separately, then on `\n` `;`
+  `&&` `||` `|` `&` `$(` and backticks), normalises and matches each one from `^`, and adds indirect-execution
+  rules (`sh -c`, `eval`, `source`, `python -c`, `node -e`, `base64 -d`, script writes) at the `confirm` tier;
+  anything over 100 000 characters is `blocked` outright. The system prompt no longer contains the
+  "scripting strategy" section that produced these samples in the first place. The Windows path helper quotes
+  each `Remove-Item` target as a PowerShell literal, so a path with a space is one argument, and the recycle-bin
+  name gets random bytes appended so two deletes in the same millisecond cannot collide.
+  **Boundary:** `echo "rm -rf /"` is now refused because quoted text is a segment of its own — the gate would
+  rather stop a harmless `echo` than miss `rm -rf /` inside `bash -c`; it is still a gate and not a sandbox,
+  since it only reads command text.
+- **A forged "Run" button in an AI answer can no longer execute in the user's terminal.** `renderMarkdown`
+  escaped code blocks but not the body, while `sanitizeHtml` allowed `BUTTON` and `data-action` — so a
+  `<button class="code-action-btn" data-action="run">` in an answer passed straight through and
+  `handleMessagesClick` emitted `terminal-command` with `execute: true`. The reachable injection sources are
+  everything the assistant reads: terminal output, logs, audit search results, remote files. The body is now
+  escaped as a whole before the markdown transforms, `BUTTON` and `data-action` left the allowlist, `target`
+  / `rel` are `A`-only, the renderer's own button is appended *after* sanitising, and clicking Run shows the
+  full command for confirmation first. Code-block placeholders moved from `\x00` to a random token, because
+  `DOMParser` rewrites NUL to U+FFFD.
+- **Credentials are no longer sent to the browser in the clear.** Listing connections returned `password`,
+  `privateKey` and `passphrase` verbatim, and `listProfiles` returned every AI `apiKey` — one XSS, one
+  tampered log or one browser extension was enough to take all of them. Connections now ship a `********`
+  placeholder and the editor treats an empty field as "unchanged"; a placeholder written back is never stored
+  as the real value. AI profiles ship `sk-****mnop` (three leading and four trailing characters, or plain
+  `****` for keys of eight characters or less, since head-and-tail on a short key is the key) plus a
+  `hasApiKey` boolean, from all three exits that used to leak — `listProfiles`, `saveProfile` and
+  `reanalyzeCosts`. A masked or empty value coming back means "unchanged", so renaming a model cannot overwrite
+  the key with `****abcd`. The one plaintext exit is `/api/ai/revealProfileKey`, behind the `aiConfig`
+  permission and writing an audit event: "let me check this is the key I think it is" is a real need, and who
+  looked at which key matters more than the key. **Boundary:** the legacy `getConfig` / `getFullConfig` still
+  return plaintext, because an older desktop or VSCode build would happily use `****` as a key; clearing the
+  input is not clearing the key — delete the profile for that.
+- **Connection handling stops trusting what the client sends.** `getSSHConfig` spread the user-submitted
+  `options` over the computed config, so `host`, `port`, `agent`, `privateKey` and `debug` could be overridden
+  wholesale; `options` is now filtered to a whitelist of numeric tuning keys, each clamped, and anything else
+  is dropped with only its key name logged. `testConnection` takes the caller's `ownerId`, refuses masked
+  credentials instead of dialling with `********`, refuses cloud metadata and reserved addresses
+  (`blockedDialTarget`, also applied inside `getSSHConfig`), and writes an `audit_events` row with
+  `tool='connection-test'`. Private-key conversion uses `fs.mkdtemp` with mode `0700` instead of a fixed
+  `/tmp` path, and no longer strips a passphrase with `ssh-keygen -p -N ""` — a protected key is now reported
+  as needing one rather than silently unprotected. `/api/audit/export` caps a single page at 10 000 rows and
+  the route limits the date range; exceeding either is an error rather than a quiet truncation, because a
+  silently truncated export is worse than no export. **Boundary:** a passphrase-protected key that used to
+  work now asks for its passphrase — the user believed it was protected and it was not.
+- **Deleting an account now removes all of its data, in one transaction, and a script keeps the table list
+  honest.** `purgeOwnerData()` deletes from a hand-written list of tables (the repository deliberately has no
+  foreign keys), and `ai_chats` / `ai_usage` / `ai_budget` were missing from it, so deleting an account left
+  dangling `owner_id`s. The list is complete, and `scripts/verify-owner-tables.mjs` (new) reconciles it against
+  `information_schema` so the next table that gets an `owner_id` and is not registered fails a check instead
+  of being remembered. The purge itself runs inside a transaction — synchronous on lite, which has one
+  connection and must not `await` mid-transaction, and `transaction(async (conn) => …)` on MySQL, using the
+  passed connection because the `query()` helpers would take a second one and make the transaction a fiction
+  — and `deleteUserAndData` wraps the purge and the `users` row together, so a failure cannot leave an
+  account with no data or data with no account. `purgeOwnerData`'s signature is unchanged, since three
+  verification scripts call it directly. **Boundary:** `auth_sessions` is not part of it — it is `user_id`
+  scoped and may live in Redis, so the caller clears it with `kickUser()` first; only account deletion is
+  transactional, other multi-table writes are not.
+- **Content-Security-Policy and the usual security headers are now sent by all three hosts.**
+  `server/utils/csp.ts` (new) computes the `script-src` hashes from the `index.html` actually being served and
+  caches them by mtime, so the two build-time inline scripts stay allowed without `'unsafe-inline'` and a
+  rebuilt bundle cannot silently invalidate a hard-coded hash. `server.js` sends them globally, the Vite dev
+  middleware sends a looser `script-src` (HMR injects inline scripts and eval source maps), and Electron's
+  `app://` handler wraps its HTML responses; `X-Content-Type-Options: nosniff`, `X-Frame-Options: SAMEORIGIN`
+  and `Referrer-Policy: strict-origin-when-cross-origin` ride along. `AETHEROPS_CSP=off` disables the whole
+  thing without a code change. **Boundary:** `style-src` keeps `'unsafe-inline'` — Vue's `:style` bindings,
+  xterm's DOM rendering and the bootstrap modal write style attributes directly, and removing it blanks the
+  page; `base-uri` is `'self'` rather than `'none'` because `index.html` carries the deployment prefix in
+  `<base href>`. Session tokens still live in `localStorage`; moving them to an `HttpOnly` cookie needs the
+  Electron and VSCode hosts to be able to send one first.
+- **Login, uploads and AI calls are rate limited.** Nothing limited anything: a password could be brute
+  forced offline (scrypt is tens of milliseconds, enough for a dictionary), and uploads and AI calls could be
+  scripted into a denial of service or a bill. `server/utils/rate-limit.ts` (new) locks a password after five
+  failures per IP or ten per account for fifteen minutes and puts uploads (30/min), AI (60/min) and
+  self-registration (10/hour) behind token buckets, wired into all three hosts. The check runs *before* scrypt,
+  so a locked attempt costs no hashing and leaks no timing; only `invalid_grant` is counted, because
+  `cipher_required` and `invalid_request` are client bugs rather than credential guesses; and failures during
+  a lockout do not extend it, or sustained brute-forcing would keep the victim out forever.
+  **Boundary:** the thresholds are fixed on purpose — a security parameter that can be configured can be set
+  to zero — with `AETHEROPS_RATE_LIMIT=off` as the single switch; counters live in an in-process LRU rather
+  than Redis, so two instances keep separate tallies and a restart releases a lockout; the Electron host has
+  no HTTP entry, so every desktop user on a machine shares one `'ipc'` bucket.
+- **The HTTP and WebSocket fronts are tighter: origin checks, body limits, dotfiles, and a shutdown that
+  tells clients.** `isAllowedOrigin` used to pass any request without an `Origin` header and any `localhost`
+  origin, so any page on the victim's machine could call the API cross-site. Reads still pass without an
+  origin (a same-origin `GET` does not send one) but every non-`GET`/`HEAD`/`OPTIONS` request and every
+  WebSocket upgrade must carry one, and loopback origins are only accepted when the host is loopback too —
+  `NODE_ENV` is not a usable signal here, because `server.js` never sets it under `pm2`. The IPv6 parsing bug
+  that made `[::1]:9801` and `::1` unrecognisable is fixed, since it is now the only loopback test.
+  `AETHEROPS_REQUIRE_ORIGIN=off` restores the old behaviour. JSON bodies are capped at 4 MB in both hosts
+  (`AETHEROPS_JSON_BODY_LIMIT` to change it; over the limit the socket is destroyed rather than the body
+  read to the end, and `server.js` has a 413 handler so the front end does not get express' HTML error page).
+  Static serving and the SPA fallback both use `dotfiles: 'deny'`, so a `.env` that ends up in `dist/` is not
+  handed to anonymous visitors. An unhandled rejection is logged and the process keeps running; ten within a
+  minute triggers a graceful shutdown that closes WebSocket clients with `1012 Server restarting`, drains the
+  pool and Redis, and exits — with a five-second timer in case the drain itself hangs.
+  `AETHEROPS_STRICT_REJECTION=1` restores exit-on-rejection. `uncaughtException` still exits immediately: after
+  a synchronous error the process state is not trustworthy and a graceful shutdown could write half-finished
+  data. Electron's IPC closes the matching gaps — `file:upload` and `file:download` apply the shared name
+  normalisation and byte limit, and `clipboard:read` authenticates instead of answering anyone.
+- **Token revocation is atomic, and the storage layer stops leaking connections and stale credentials.**
+  `remove()` was DEL token → GET index → compare → DEL index, and a re-login between those steps made the
+  in-flight request delete the *new* token's index — "logged out the moment I logged in"; `kick()` had the
+  same shape. Both are single Lua scripts now, keeping the "only clear the index if it still points at this
+  token" guard inside the script; the sqlite branch was already one `DELETE`. `getRedis()` judged reuse by
+  `isReady`, so during a reconnect every request built a new client and abandoned the old one; it now reuses
+  by `isOpen` (commands queue on a reconnecting client and run when it is back), tracks a generation so stale
+  callbacks are dropped, and quits the previous client before overwriting the reference. The pool signature
+  includes a hash of the password, so changing it no longer leaves the pool dialling with the old one until a
+  restart — the hash, not the password, because the signature sits on `globalThis`. `limit` / `offset` are
+  `Math.trunc`ed in five repositories, where a decimal or `1e3` used to make the driver throw a 500, and
+  host metrics gained a 10 000-row ceiling because it passes `limit` through.
+- **A session token is re-checked against the account row on every request, so deleting, disabling or
+  re-permissioning an account takes effect immediately.** The payload in the token store is a snapshot taken
+  at login, and nothing re-read it: a deleted account's token kept working until the token expired (two hours
+  by default), and a permission withdrawn by an administrator kept applying to live sessions. `authenticate`
+  now reads the `users` row by primary key, refuses a missing account and a `disabled` one — removing the
+  token and its index on the way out, through the same atomic script, so a later request does not repeat the
+  query — and overwrites `username`, `displayName`, `role`, `status` and `permissions` in the payload with
+  what the database says before renewing. `pending` is deliberately allowed through: the login flow admits a
+  pending account so it can render the "waiting for authorisation" screen, its permission bits are all off and
+  business endpoints still answer 403. **Boundary:** every request costs one extra primary-key query, and a
+  database error is treated as "not authenticated" — passing the request when the account state cannot be
+  read would turn the hardening into "no check at all when the database is down".
 
 ## [0.1.5] — 2026-11-26
 

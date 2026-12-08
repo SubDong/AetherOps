@@ -201,6 +201,9 @@ export async function listMinuteMetrics(
   to: Date,
   limit = 2000,
 ): Promise<MinuteMetricRow[]> {
+  // 小数会让 SQL 直接报语法错（对外是 500）；上限是防一次查询把整张表拉进内存。
+  // limit <= 0 沿用原来的语义（回落到 2000），不做成「1 条」。
+  const safeLimit = Math.min(Number(limit) > 0 ? Math.trunc(Number(limit)) : 2000, 10000);
   const rows = await query<any>(
     `SELECT connection_id, hostname, bucket, samples,
             cpu_pct_avg, cpu_pct_max, mem_pct_avg, mem_pct_max,
@@ -209,7 +212,7 @@ export async function listMinuteMetrics(
      FROM host_metrics_minute
      WHERE owner_id = ? AND connection_id = ? AND bucket >= ? AND bucket < ?
      ORDER BY bucket ASC
-     LIMIT ${Number(limit) > 0 ? Number(limit) : 2000}`,
+     LIMIT ${safeLimit}`,
     [ownerId, connectionId, from, to],
   );
   return rows.map(toMinuteMetricRow);

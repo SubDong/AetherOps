@@ -20,7 +20,16 @@ export interface AIProfile {
   label: string;
   enabled: boolean;
   provider: string;
+  /**
+   * 服务端下发的是掩码（如 `sk-****abcd`），不是明文。
+   *
+   * 要判断「配没配 Key」必须用 hasApiKey：掩码也是非空串，靠 apiKey 非空会把
+   * 一把已经被抹掉的 Key 当成可用配置。提交时没动过输入框就原样回传（或留空），
+   * 服务端会识别成「未修改」并沿用旧值。
+   */
   apiKey: string;
+  /** 是否已配置 Key；服务端在掩码的同时补上 */
+  hasApiKey?: boolean;
   baseUrl: string;
   model: string;
   maxTokens?: number;
@@ -51,6 +60,16 @@ export function listProfiles() {
 
 export function saveProfile(profile: Partial<AIProfile>) {
   return request<AIProfile>('/api/ai/saveProfile', profile).then(unwrap);
+}
+
+/**
+ * 取某一套配置的明文 Key（复制 / 核对用）。
+ *
+ * 常态下前端不持有明文（见 AIProfile.apiKey），只有这一个动作需要，
+ * 而且服务端会写审计。返回的明文用完即弃，不要再写回任何状态。
+ */
+export function revealProfileKey(id: string) {
+  return request<{ id: string; apiKey: string }>('/api/ai/revealProfileKey', { id }).then(unwrap);
 }
 
 export function deleteProfile(id: string) {

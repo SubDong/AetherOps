@@ -1,3 +1,4 @@
+import * as crypto from 'crypto';
 import * as fs from 'fs';
 import type { Pool, PoolOptions } from 'mysql2/promise';
 import * as mysql from 'mysql2/promise';
@@ -111,9 +112,22 @@ export function buildPoolOptions(db: DatabaseConfig, overrides: Partial<PoolOpti
   return { ...options, ...overrides };
 }
 
-/** 连接参数指纹：配置变了（换了库、改了池上限）就要重建连接池 */
+/**
+ * 连接参数指纹：配置变了（换了库、改了池上限、**改了口令**）就要重建连接池。
+ *
+ * 口令必须进来：mysql2 把 password 固化在池里的每条连接上，签名不含它就等于
+ * 「改了 DB 口令后继续拿旧口令去连」—— 表现是明明改对了密码却一直
+ * ER_ACCESS_DENIED_ERROR，而且只有重启才能恢复。
+ *
+ * 只放哈希不放明文：这个串会留在 state.signature 里，而 state 挂在 globalThis 上，
+ * 不排除哪天被诊断接口或日志打出去。
+ */
 function signatureOf(db: DatabaseConfig): string {
-  return [db.host, db.port, db.user, db.database, db.connectionLimit, db.ssl ? 'tls' : 'plain', db.timezone].join('|');
+  const secret = crypto.createHash('sha256').update(String(db.password ?? '')).digest('hex').slice(0, 16);
+  return [
+    db.host, db.port, db.user, db.database, db.connectionLimit,
+    db.ssl ? 'tls' : 'plain', db.timezone, `pw:${secret}`,
+  ].join('|');
 }
 
 export function getPool(): Pool {

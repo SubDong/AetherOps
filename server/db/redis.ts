@@ -18,11 +18,17 @@ const REDIS_STATE_KEY = Symbol.for('aetherops.redis.state');
 interface RedisState {
   client: RedisClient | null;
   connecting: Promise<RedisClient> | null;
+  /** 建连时用的连接串：目标没变就不该另起一条连接 */
+  url: string;
+  /** 每次新建 client 自增；旧 client 的回调据此判定自己已过期 */
+  generation: number;
 }
 
 function redisState(): RedisState {
   const holder = globalThis as unknown as Record<symbol, RedisState | undefined>;
-  if (!holder[REDIS_STATE_KEY]) holder[REDIS_STATE_KEY] = { client: null, connecting: null };
+  if (!holder[REDIS_STATE_KEY]) {
+    holder[REDIS_STATE_KEY] = { client: null, connecting: null, url: '', generation: 0 };
+  }
   return holder[REDIS_STATE_KEY] as RedisState;
 }
 
@@ -75,21 +81,39 @@ export async function probeRedis(cfg: RedisConfig = loadConfig().redis, timeoutM
 /** 长连接单例；首次调用时才建连 */
 export async function getRedis(): Promise<RedisClient> {
   const state = redisState();
-  if (state.client?.isReady) return state.client;
+  const cfg = loadConfig().redis;
+  const url = buildRedisUrl(cfg);
+
+  // 同一个目标且 client 还开着：不管此刻 ready 不 ready 都复用它。
+  // !isReady 说明 node-redis 正在按 reconnectStrategy 自己重连，这时另起一条会把旧连接
+  // 连同它上面的订阅一起丢掉，而旧连接没人 quit —— 重连窗口里每来一个请求就多泄漏一条。
+  // 命令在未 ready 的 client 上会排队，重连成功后照常执行。
+  if (state.client && state.url === url && state.client.isOpen) {
+    if (state.client.isReady) return state.client;
+    if (state.connecting) return state.connecting;
+    return state.client;
+  }
   if (state.connecting) return state.connecting;
 
-  const cfg = loadConfig().redis;
   state.connecting = (async () => {
+    const generation = ++state.generation;
     const c = createClient({
-      url: buildRedisUrl(cfg),
+      url,
       // 运行期允许重连：Redis 短暂重启不该让整个服务不可用
       socket: {
         connectTimeout: cfg.connectTimeoutMs,
         reconnectStrategy: (retries) => Math.min(200 * (retries + 1), 3000),
       },
     });
-    c.on('error', (err) => console.error(`[redis] ${err.message}`));
-    c.on('reconnecting', () => console.warn('[redis] reconnecting...'));
+    c.on('error', (err) => {
+      // 已被换掉的 client 不该再刷屏：它报的是它自己那条已废弃连接的事
+      if (generation !== state.generation) return;
+      console.error(`[redis] ${err.message}`);
+    });
+    c.on('reconnecting', () => {
+      if (generation !== state.generation) return;
+      console.warn('[redis] reconnecting...');
+    });
     // 重连策略开着时，首次 connect() 失败不会 reject 而是一直重试，
     // 首连接必须自己卡超时，否则第一个请求会无声地悬在那里。
     let timer: NodeJS.Timeout | undefined;
@@ -109,7 +133,17 @@ export async function getRedis(): Promise<RedisClient> {
     } finally {
       if (timer) clearTimeout(timer);
     }
+    // 换目标（或旧 client 已关）：先把它关掉再覆盖，否则旧连接一直挂到进程退出
+    const stale = state.client;
+    state.client = null;
+    if (stale) {
+      try {
+        if (stale.isOpen) await stale.quit();
+        else stale.destroy();
+      } catch { /* ignore */ }
+    }
     state.client = c;
+    state.url = url;
     return c;
   })();
 
@@ -141,6 +175,7 @@ export async function closeRedis(): Promise<void> {
   const state = redisState();
   const c = state.client;
   state.client = null;
+  state.url = '';
   if (!c) return;
   try {
     if (c.isOpen) await c.quit();

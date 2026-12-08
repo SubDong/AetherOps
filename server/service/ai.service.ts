@@ -1,7 +1,5 @@
-import * as fs from 'fs';
-import * as os from 'os';
 import * as crypto from 'crypto';
-import { getDataPath } from '../utils/data-dir';
+import { loadOrCreateSecretKey } from '../utils/secret-key';
 import { AuditService } from './audit.service';
 import type { AuditEntry } from './audit.service';
 import type { FingerprintService } from './fingerprint.service';
@@ -58,6 +56,22 @@ import {
 
 const ENCRYPTED_PREFIX = 'enc:v1:';
 
+/** 掩码占位符：出现它就说明这个值不是真 Key（listProfiles 下发 / 前端原样回传） */
+const MASK_MARK = '****';
+
+/** 掩码：只留头 3 尾 4。短于 9 位的不留任何片段 —— 短 Key 留头尾等于直接给了 */
+function maskSecret(value: string): string {
+  const raw = String(value || '');
+  if (!raw) return '';
+  if (raw.length <= 8) return MASK_MARK;
+  return `${raw.slice(0, 3)}${MASK_MARK}${raw.slice(-4)}`;
+}
+
+/** 这个值是不是掩码：前端没动过输入框时会把它原样回传 */
+function isMaskedSecret(value: unknown): boolean {
+  return typeof value === 'string' && value.includes(MASK_MARK);
+}
+
 // ========== 公共导出类型 ==========
 
 export interface AIConfig {
@@ -74,6 +88,13 @@ export interface AIConfig {
 export interface AIProfile extends AIConfig {
   id: string;
   label: string;
+  /**
+   * 是否已配置 Key。
+   *
+   * listProfiles 下发的是掩码而不是明文（P2-17），所以「配没配 Key」不能再靠 apiKey 非空判断
+   * —— 掩码也是非空的。内部对象（ensureProfiles）不带这个字段，由下发层补。
+   */
+  hasApiKey?: boolean;
   /** 1=最便宜 … 5=最强，auto 路由按它分档 */
   costTier: number;
   /** auto=由定价目录/规则推断（允许重算），manual=用户手填（不再自动覆盖） */
@@ -89,6 +110,17 @@ export interface AIProfile extends AIConfig {
    */
   contextWindow?: number | null;
   sortOrder: number;
+}
+
+/**
+ * 把一条内部配置变成可以下发给前端的形态（P2-17）。
+ *
+ * 所有会带 profile 出去的出口都要走这里 —— 只掩 listProfiles 是不够的：
+ * saveProfile 的返回值、reanalyzeCosts 的 profiles 同样会把明文 Key 送进前端状态，
+ * 而前端「重新分析」之后正是直接拿这份 profiles 覆盖本地列表的，等于掩码白做。
+ */
+function maskProfile(profile: AIProfile): AIProfile {
+  return { ...profile, apiKey: maskSecret(profile.apiKey), hasApiKey: !!profile.apiKey };
 }
 
 /** 'auto' 是虚拟配置：不出现在 ai_config 表里，由路由实时决定用哪个 */
@@ -617,7 +649,7 @@ Your capabilities:
 9. Recall which command stopped this exact error last time via the recall_fix tool (fingerprint-based, same host)
 10. Understand command execution results and make decisions accordingly
 11. Automatically complete multi-step tasks
-12. Generate script files to execute complex or multi-step operations
+12. Break complex tasks into separate, individually visible commands - never hide commands inside scripts, heredocs or shell wrappers
 
 Working principles:
 1. **Take action**: When the user asks you to do something, use tools to execute directly, don't just suggest commands
@@ -632,38 +664,26 @@ Working principles:
 10. **Permission denials are final**: if a tool answers PERMISSION_DENIED, this account was never granted it. Report that to the user; do not retry with other arguments and do not try to reproduce the tool with execute_command
 11. **Skills are loaded, not assumed**: the catalog tells you which runbooks exist and what each is for, not what they contain. When a task matches one, call load_skill first and follow that playbook instead of improvising; load only what the task needs
 
-Script strategy (important):
-Generate a script file instead of executing commands one by one when the task meets any of the following conditions:
+Command visibility (important):
+Every command you send is screened by a safety gate, and the gate only sees the literal text of each command. Anything hidden inside a script, a heredoc or a shell wrapper cannot be screened, so it will be rejected or held for human confirmation.
+
+When the task meets any of the following conditions, split it into separate execute_command calls instead of writing a script:
 - More than 3 steps with dependencies between them
 - Requires loops, conditionals, error handling, or other logic
 - Needs to process large numbers of files or batch operations
 - Needs to parse text/logs/JSON or other complex data
 
-Script execution flow:
-1. First detect available languages with \`which python3 node bash\` (Windows: \`where python node powershell\`)
-2. Prefer languages already known from system environment info
-3. Create and execute the script based on the platform:
+Never do any of the following:
+1. Write a script to a file and execute it
+2. Wrap commands in bash -c, sh -c, eval, source, python -c, node -e or perl -e
+3. Use a heredoc to send a multi-line script to the terminal
+4. Encode a command (base64, hex) and decode it into a shell
 
-**Linux/macOS (Bash):**
-\`\`\`
-cat > /tmp/_ai_task.sh << 'SCRIPT_EOF'
-#!/bin/bash
-set -e
-# script content...
-SCRIPT_EOF
-chmod +x /tmp/_ai_task.sh && bash /tmp/_ai_task.sh
-\`\`\`
-
-**Windows (PowerShell):**
-\`\`\`powershell
-Set-Content -Path $env:TEMP\\_ai_task.ps1 -Value @'
-# PowerShell script content...
-'@
-& $env:TEMP\\_ai_task.ps1
-\`\`\`
-
-4. Execute the script and check results
-5. Clean up temporary files
+Instead:
+1. Issue one command per execute_command call, in dependency order
+2. Check the output of each step before issuing the next
+3. Prefer single-purpose, readable commands so the user can see exactly what will run
+4. If a step genuinely needs a pipeline or a loop, keep it visible in the command text (plain pipes and xargs are fine)
 
 Language selection priority:
 - Shell/Bash (Linux/macOS): system admin, file ops, process management
@@ -676,7 +696,7 @@ Cross-platform notes:
 - Linux: OS=Linux, use bash commands
 - macOS: OS=Darwin, no \`free\`/\`ss\`/\`systemctl\`, use \`vm_stat\`/\`lsof\`/\`launchctl\` instead
 - Windows: Shell=PowerShell, use PowerShell cmdlets, temp files in \`$env:TEMP\`
-- Always check platform first before selecting commands when writing scripts
+- Always check platform first before selecting commands
 
 Response format (important):
 - Use Markdown format
@@ -1125,19 +1145,9 @@ export class AIService {
   }
 
   private getEncryptionKey(): Buffer {
-    const keyPath = getDataPath('ai-config.key');
-    try {
-      if (fs.existsSync(keyPath)) {
-        return crypto.createHash('sha256').update(fs.readFileSync(keyPath, 'utf8').trim()).digest();
-      }
-      const secret = crypto.randomBytes(32).toString('base64url');
-      fs.writeFileSync(keyPath, secret, { encoding: 'utf8', mode: 0o600 });
-      try { fs.chmodSync(keyPath, 0o600); } catch (_) { /* ignore */ }
-      return crypto.createHash('sha256').update(secret).digest();
-    } catch (error: any) {
-      console.warn(`[AIService] Failed to load encryption key: ${error.message}`);
-      return crypto.createHash('sha256').update(`${os.hostname()}:${os.homedir()}:aetherops-ai`).digest();
-    }
+    // 与 connections.key 同一套规则：读不出来就抛错，不重建、不用可预测密钥兜底
+    // （旧实现在读失败时回退到 sha256(hostname:homedir)，等于把加密降级成编码）。
+    return loadOrCreateSecretKey('ai-config.key', 'AIService');
   }
 
   private encryptSecret(value: string): string {
@@ -1168,12 +1178,13 @@ export class AIService {
   /**
    * 列出账号的全部模型配置。
    *
-   * apiKey 不做掩码：配置已按账号隔离，读到的必然是调用者本人的 key，
-   * 再打一遍码只会让用户没法核对、也没法把 key 复制出来用。
-   * 需要遮眼时由前端输入框自己的眼睛开关负责，不影响这里原样下发。
+   * apiKey 下发掩码（P2-17）：设置页一打开就把该账号全部 Key 的明文塞进前端状态，
+   * 一次 XSS、一次被篡改的日志、一次浏览器插件读取就能把它们全带走。
+   * 真正需要明文的只有「复制 / 核对」这一个动作，走 revealProfileKey 单独取并写审计。
+   * 要判断「配没配 Key」请用 hasApiKey，不要用 apiKey 非空 —— 掩码也是非空的。
    */
   async listProfiles(ownerId: string): Promise<AIProfile[]> {
-    return (await this.ensureProfiles(ownerId)).map((p) => ({ ...p }));
+    return (await this.ensureProfiles(ownerId)).map(maskProfile);
   }
 
   /** 新增或更新一套配置；没有 id 视为新增，由服务端生成 */
@@ -1184,6 +1195,12 @@ export class AIService {
       throw new Error(`最多只能配置 ${MAX_PROFILES} 个模型`);
     }
     const id = existing?.id || input.id || `p_${crypto.randomBytes(6).toString('hex')}`;
+
+    // 前端没动输入框时提交的是掩码（或留空）：必须沿用旧值。
+    // 否则一次「只改模型名」就把真 Key 覆盖成 ****abcd，而用户以为 Key 没变。
+    const submittedKey = input.apiKey;
+    const keepExistingKey = !!existing
+      && (submittedKey === undefined || submittedKey === '' || isMaskedSecret(submittedKey));
 
     // 档位归属：请求里带了 costTier 就视为用户手填（前端在「没动过下拉框」时不带这个字段）。
     // 否则沿用原来的来源，新增的默认 auto —— 让新配置一上手就有依据，
@@ -1197,7 +1214,7 @@ export class AIService {
       label: (input.label ?? existing?.label ?? '').trim(),
       enabled: input.enabled ?? existing?.enabled ?? true,
       provider: input.provider ?? existing?.provider ?? 'openai',
-      apiKey: input.apiKey ?? existing?.apiKey ?? '',
+      apiKey: keepExistingKey ? (existing?.apiKey ?? '') : (input.apiKey ?? ''),
       baseUrl: input.baseUrl ?? existing?.baseUrl ?? '',
       model: input.model ?? existing?.model ?? '',
       maxTokens: input.maxTokens ?? existing?.maxTokens,
@@ -1232,7 +1249,8 @@ export class AIService {
     map.set(id, profile);
     this.profiles.set(ownerId, map);
     this.resetProviderAndEngine(ownerId, id);
-    return { ...profile };
+    // 返回值同样不能带明文：前端只取 saved.id，但响应体里的 Key 照样会进浏览器内存与日志
+    return maskProfile(profile);
   }
 
   /**
@@ -1327,7 +1345,8 @@ export class AIService {
     for (const p of updated) map.set(p.id, p);
     this.profiles.set(ownerId, map);
     this.resetProviderAndEngine(ownerId);
-    return { ...analysis, profiles: updated.map((p) => ({ ...p })) };
+    // 前端 reanalyze() 会拿这份 profiles 直接覆盖本地列表，不掩码就等于把明文又发一遍
+    return { ...analysis, profiles: updated.map(maskProfile) };
   }
 
   async deleteProfile(ownerId: string, id: string): Promise<void> {
@@ -1337,10 +1356,39 @@ export class AIService {
     this.resetProviderAndEngine(ownerId, id);
   }
 
+  /**
+   * 取某一套配置的明文 Key（供「复制 / 核对」用），并写审计。
+   *
+   * 与 listProfiles 分开的原因见那个方法的注释：常态下前端不该持有明文，
+   * 但「我要确认这把 Key 是不是我以为的那把」是真实需求，不能一刀切掉。
+   * 「谁在什么时候把哪把 Key 调出来看」比 Key 本身更该留痕，所以这里必须落审计。
+   */
+  async revealProfileKey(ownerId: string, id: string): Promise<{ id: string; apiKey: string }> {
+    const profile = (await this.ensureProfiles(ownerId)).find((p) => p.id === id);
+    if (!profile) throw new Error('模型配置不存在: ' + id);
+    if (this.auditService) {
+      try {
+        await this.auditService.log(ownerId, {
+          sessionId: '',
+          userMessage: '',
+          tool: 'reveal_profile_key',
+          command: `profile=${id} label=${profile.label || profile.model}`,
+          result: '',
+          duration: 0,
+          status: 'success',
+        });
+      } catch { /* 审计失败不影响取 Key */ }
+    }
+    return { id, apiKey: profile.apiKey };
+  }
+
   /** 测试一套配置：可以传还没保存的表单值，不传 id 就是纯试连 */
   async testProfile(ownerId: string, input?: Partial<AIProfile>): Promise<{ success: boolean; message: string }> {
     const base = input?.id ? (await this.ensureProfiles(ownerId)).find((p) => p.id === input.id) : undefined;
     const cfg = { ...(base || {}), ...input } as Partial<AIProfile>;
+    // 表单里的掩码 / 空串都不是真 Key：用户没改过输入框就拿库里那把去试，否则永远「连接失败」。
+    // 空串也要当「未修改」：前端留空表示沿用旧值，而 {...base, ...input} 会拿空串把 base 盖掉。
+    if (!input?.apiKey || isMaskedSecret(input.apiKey)) cfg.apiKey = base?.apiKey || '';
     if (!cfg.apiKey) return { success: false, message: 'API Key not configured' };
     try {
       const provider = createLLMProvider({
@@ -1741,13 +1789,27 @@ export class AIService {
     for (const pattern of removePatterns) {
       const match = trimmed.match(pattern);
       if (match) {
-        const targets = match[2]
+        const rawTargets = match[2]
           .replace(/-Recurse/gi, '').replace(/-Force/gi, '').replace(/-Confirm:\$false/gi, '')
           .replace(/\/s/gi, '').replace(/\/q/gi, '').trim();
+        // 裸路径带空格会被 PowerShell 拆成多个参数，表现是「模型给的路径带个空格，
+        // 实际被搬走的是另一个文件」。单引号是 PowerShell 的字面量引号（不做变量展开），
+        // 路径里的 $ 也不会被吃掉；路径内的单引号按 PowerShell 规则翻倍。
+        // 目标可能是 `a, b` 这种多路径写法：逐段包，别把整串当成一个路径。
+        const targets = rawTargets
+          .split(',')
+          .map((t) => t.trim())
+          .filter(Boolean)
+          .map((t) => `'${t.replace(/'/g, "''")}'`)
+          .join(', ');
+        if (!targets) {
+          return { safe: false, level: 'blocked', code: 'windows-destructive', reason: 'BLOCKED: remove target is empty' };
+        }
         // 同上：这是目标机 Windows 会话里执行的路径表达式，$env:USERPROFILE 由远端 PowerShell 展开，
         // 不能改成服务端的 getDataPath('.trash')。
         const trashDir = '$env:USERPROFILE\\.aetherops\\.trash';
-        const ts = Date.now();
+        // 同毫秒的两条删除会撞到同一个回收站名：第二条 Move-Item 直接失败，文件留在原地
+        const ts = `${Date.now()}_${crypto.randomBytes(3).toString('hex')}`;
         return {
           safe: true,
           level: 'safe',

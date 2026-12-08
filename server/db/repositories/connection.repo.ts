@@ -72,7 +72,10 @@ function toRow(c: ConnectionEntity, isInsert: boolean): any[] {
   return [
     c.id,
     c.name,
-    c.type === 'local' ? 'local' : 'ssh',
+    // 强制 'ssh'：服务端主机上的 shell 只能走虚拟连接 __local__（带管理员口令门禁）。
+    // 客户端提交的 type='local' 一律不落库——否则就是一条绕过门禁拿服务端 shell 的路。
+    // 库里已存在的历史 local 行由 ssh.service 的 requireServerShellPassword 兑底。
+    'ssh',
     c.host || '',
     Number.isInteger(c.port) && c.port > 0 ? c.port : 22,
     c.username || '',

@@ -21,6 +21,13 @@ import {
 import type { PermissionKey, UserPermissions, UserRole, UserStatus } from '../model/user.entity';
 import type { TokenPayload } from '../service/auth.service';
 import { openSecretInput, sealSecretOutput } from '../utils/transport-crypto';
+import {
+  REGISTER_BUCKET,
+  checkPasswordAttempt,
+  clearPasswordFailures,
+  recordPasswordFailure,
+  takeToken,
+} from '../utils/rate-limit';
 
 export interface AccountRouteResult {
   status: number;
@@ -124,7 +131,33 @@ export async function handleAccountRoutes(
           };
         }
         // 口令是密文：抓到请求体也只能看到 ao1.xxx.yyy（见 utils/transport-crypto）
-        const issued = await login(String(input.username || ''), readSecret(input, 'password'), ctx.ip);
+        //
+        // 限流必须排在读口令之前：被锁时连 scrypt 都不该跑 —— 爆破本身就是拿 CPU 换机会，
+        // 而且少算一次哈希就少给一次「口令对不对」的时序信息。
+        const username = String(input.username || '');
+        const verdict = checkPasswordAttempt(ctx.ip, username);
+        if (!verdict.allowed) {
+          return {
+            status: 429,
+            headers: { ...NO_STORE_HEADERS, 'Retry-After': String(verdict.retryAfterSeconds) },
+            body: {
+              error: 'too_many_requests',
+              error_description: `登录尝试过于频繁，请 ${verdict.retryAfterSeconds} 秒后再试`,
+            },
+          };
+        }
+        let issued: Awaited<ReturnType<typeof login>>;
+        try {
+          issued = await login(username, readSecret(input, 'password'), ctx.ip);
+        } catch (e: any) {
+          // 只给「凭据不对」计数：cipher_* 是报文没加密（客户端 bug），不该把人锁掉。
+          // 账号被禁用也用 invalid_grant（口令其实是对的），一并计数是有意的 ——
+          // 那依然是一次失败的认证尝试。
+          if (e instanceof AuthError && e.code === 'invalid_grant') recordPasswordFailure(ctx.ip, username);
+          throw e;
+        }
+        // 成功即清零：否则用户输错几次之后，正常登录也会被自己之前的手滑锁掉
+        clearPasswordFailures(ctx.ip, username);
         return {
           status: 200,
           headers: NO_STORE_HEADERS,
@@ -148,6 +181,19 @@ export async function handleAccountRoutes(
       /* ---------------- 自助 ---------------- */
 
       case '/api/auth/register': {
+        // 自助注册按 IP 限流：脚本刷号会直接写库并把用户名空间占满，
+        // 而注册本身不需要任何凭据，是三条公开端点里最容易被自动化打的一条
+        const verdict = takeToken('register', ctx.ip || 'unknown', REGISTER_BUCKET.capacity, REGISTER_BUCKET.refillPerSecond);
+        if (!verdict.allowed) {
+          return {
+            status: 429,
+            headers: { ...NO_STORE_HEADERS, 'Retry-After': String(verdict.retryAfterSeconds) },
+            body: {
+              error: 'too_many_requests',
+              error_description: `注册过于频繁，请 ${verdict.retryAfterSeconds} 秒后再试`,
+            },
+          };
+        }
         const user = await register(String(input.username || ''), readSecret(input, 'password'), input.displayName);
         return ok({ user, expiresIn: tokenTtlSeconds() });
       }
@@ -169,7 +215,29 @@ export async function handleAccountRoutes(
 
       case '/api/auth/changePassword': {
         const user = requireUser(ctx);
-        await changeOwnPassword(user.userId, readSecret(input, 'oldPassword'), readSecret(input, 'newPassword'));
+        // 与登录同一套闸门：改密要验旧口令，同样能拿来爆破 —— 拿到会话的人反复试旧口令
+        // 就是在枚举别人的口令。账号维度用令牌里的用户名（userId 不是给人看的标识）
+        const username = String(user.username || user.userId || '');
+        const verdict = checkPasswordAttempt(ctx.ip, username);
+        if (!verdict.allowed) {
+          return {
+            status: 429,
+            headers: { ...NO_STORE_HEADERS, 'Retry-After': String(verdict.retryAfterSeconds) },
+            body: {
+              error: 'too_many_requests',
+              error_description: `口令尝试过于频繁，请 ${verdict.retryAfterSeconds} 秒后再试`,
+            },
+          };
+        }
+        try {
+          await changeOwnPassword(user.userId, readSecret(input, 'oldPassword'), readSecret(input, 'newPassword'));
+        } catch (e: any) {
+          // 只有「原口令不对 / 账号不存在」计数；新口令不合规（invalid_request）与
+          // 报文没加密（cipher_*）都是客户端问题，不该把人锁掉
+          if (e instanceof AuthError && e.code === 'invalid_grant') recordPasswordFailure(ctx.ip, username);
+          throw e;
+        }
+        clearPasswordFailures(ctx.ip, username);
         return ok(true);
       }
 

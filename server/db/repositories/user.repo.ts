@@ -1,4 +1,5 @@
-import { execute, query, queryOne } from '../pool';
+import { currentDialect, execute, query, queryOne, transaction } from '../pool';
+import { getSqlite, sqliteTransactionSync } from '../sqlite';
 import {
   PERMISSION_COLUMNS,
   PERMISSION_KEYS,
@@ -151,22 +152,76 @@ export async function deleteUserRow(id: string): Promise<number> {
 }
 
 /**
+ * 删号时必须清掉的全部按账号表（子表在前）。
+ *
+ * 不建外键（0001 的约定），所以这张清单是唯一的事实来源：
+ * 新增带 owner_id 的表就必须登记在这里，否则删号后留下孤儿行。
+ * scripts/verify-owner-tables.mjs 会拿 information_schema 跟它对账，
+ * 漏登记会直接报错而不是等到某天删号才发现。
+ *
+ * auth_sessions 不在这里：它是 user_id 维度，且 kickUser() 已经先把它清了。
+ */
+export const OWNER_TABLES: readonly string[] = [
+  'ai_messages', 'ai_history', 'ai_chats', 'ai_usage', 'ai_budget',
+  'audit_events', 'snippets', 'skills', 'sessions', 'ai_config',
+  'auth_watch_tokens',
+  // P4–P6 新增的按账号数据：host_metrics_minute / error_fingerprints / alerts / alert_mutes / incidents / alert_oncall
+  'host_metrics_minute', 'error_fingerprints', 'alerts', 'alert_mutes', 'incidents', 'alert_oncall',
+  'connections',
+];
+
+/**
  * 删除账号时连带清掉它名下的全部业务数据。
  * 不建外键（0001 的约定），所以必须在这里显式做，顺序按「子表在前」。
+ *
+ * 必须是一个事务（P2-6）：这里是二十张表逐张 DELETE，中途任何一张失败（锁等待、连接被掐、
+ * 某张表结构对不上）都会留下「删了一半」的账号 —— 用户以为号没了，实际数据还在，
+ * 而重新登录又发现账号还在，比直接失败更难查。表名来自 OWNER_TABLES 常量，不是用户输入。
  */
 export async function purgeOwnerData(ownerId: string): Promise<void> {
-  // 子表在前：alerts 挂在 incidents 上，先删告警再删事件。
-  // host_metrics_minute / error_fingerprints / alerts / alert_mutes / incidents / alert_oncall
-  // 都是 P4–P6 新增的按账号数据，漏一张就会在删号后留下孤儿行（凭 id 还能被别处读到）。
-  // auth_watch_tokens 同理：令牌本身会因为「账号不 active」而失效，但行还在，
-  // 留着它等于把一张废弃大屏的哈希永久挂在库里。
-  const tables = [
-    'ai_messages', 'ai_history', 'audit_events', 'snippets', 'skills', 'sessions', 'ai_config',
-    'auth_watch_tokens',
-    'host_metrics_minute', 'error_fingerprints', 'alerts', 'alert_mutes', 'incidents', 'alert_oncall',
-    'connections',
-  ];
-  for (const table of tables) {
-    await execute(`DELETE FROM ${table} WHERE owner_id = ?`, [ownerId]);
+  if (currentDialect() === 'sqlite') {
+    // lite 只有一个连接且语句同步执行：用同步事务，中间不 await，别的请求插不进来
+    sqliteTransactionSync(() => {
+      const db = getSqlite();
+      for (const table of OWNER_TABLES) {
+        db.prepare(`DELETE FROM ${table} WHERE owner_id = ?`).run(ownerId);
+      }
+    });
+    return;
   }
+  await transaction(async (conn) => {
+    for (const table of OWNER_TABLES) {
+      await conn.execute(`DELETE FROM ${table} WHERE owner_id = ?`, [ownerId]);
+    }
+  });
+}
+
+/**
+ * 删号：清掉名下全部业务数据 + 删掉账号行，放在同一个事务里。
+ *
+ * 分两步调用时（purgeOwnerData 成功、deleteUserRow 失败）会留下一个「数据没了但账号还在」
+ * 的空壳账号 —— 用户重新登录看到的是一个空界面，比直接失败更难查。
+ *
+ * auth_sessions 不参与：它是 user_id 维度，且可能落在 Redis 上，由调用方先 kickUser() 清掉。
+ */
+export async function deleteUserAndData(ownerId: string): Promise<number> {
+  if (currentDialect() === 'sqlite') {
+    let affected = 0;
+    sqliteTransactionSync(() => {
+      const db = getSqlite();
+      for (const table of OWNER_TABLES) {
+        db.prepare(`DELETE FROM ${table} WHERE owner_id = ?`).run(ownerId);
+      }
+      // better-sqlite3 把 changes 标成 number | bigint（bigint 只在开了 safeIntegers 时出现）
+      affected = Number(db.prepare('DELETE FROM users WHERE id = ?').run(ownerId).changes);
+    });
+    return affected;
+  }
+  return transaction(async (conn) => {
+    for (const table of OWNER_TABLES) {
+      await conn.execute(`DELETE FROM ${table} WHERE owner_id = ?`, [ownerId]);
+    }
+    const [result] = await conn.execute('DELETE FROM users WHERE id = ?', [ownerId]);
+    return (result as any)?.affectedRows || 0;
+  });
 }

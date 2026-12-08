@@ -150,7 +150,8 @@ export async function listIncidents(
   ownerId: string,
   filter: { status?: IncidentStatus | ''; limit?: number } = {},
 ): Promise<IncidentRow[]> {
-  const limit = Math.min(Math.max(Number(filter.limit) || 50, 1), 200);
+  // Math.trunc 同 alert.repo：小数 limit 拼进 SQL 会直接报语法错（对外是 500）
+  const limit = Math.min(Math.max(Math.trunc(Number(filter.limit) || 50), 1), 200);
   const where: string[] = ['owner_id = ?'];
   const params: any[] = [ownerId];
   if (filter.status) {
