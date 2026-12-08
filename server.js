@@ -170,6 +170,12 @@ app.use(async (req, res, next) => {
     || (pathname.startsWith('/ws/') ? requestUrl.searchParams.get('token') || '' : '');
   req.authToken = token;
   req.user = null;
+  // 鉴权后端（MySQL / Redis）不可用与「令牌无效」必须分开回码。
+  // 前端只在 401 时清本地令牌并回登录页（src/utils/request.ts、src/service/base.ts），
+  // 把一次数据库抖动报成 401，等于让全站用户被登出、且必须重新输一遍口令
+  // —— 而 Redis 里的令牌其实还剩一个多小时。503 仍然是 fail-closed（不放行），
+  // 只是不牵连前端把好端端的令牌删掉。
+  let authUnavailable = false;
   if (token) {
     try {
       const { authenticate } = require('./dist/server/service/auth.service');
@@ -177,7 +183,8 @@ app.use(async (req, res, next) => {
       // 而不是先信了再在业务层拒一次
       req.user = await authenticate(token, { allowWatch: pathname.startsWith('/api/watch/') });
     } catch (err) {
-      // Redis 故障等：不把异常当「已登录」，但要让它落日志而不是静默 401
+      // 查不到账号状态就放行，等于把鉴权变成「数据库挂了就不校验」
+      authUnavailable = true;
       console.error('[Auth] 令牌校验失败: ' + (err && err.message ? err.message : err));
     }
   }
@@ -186,6 +193,13 @@ app.use(async (req, res, next) => {
   const needsAuth = pathname.startsWith('/api/') || pathname.startsWith('/ws/');
   const isPublic = PUBLIC_PATHS.has(pathname);
   if (needsAuth && !isPublic && !req.user) {
+    if (authUnavailable) {
+      res.statusCode = 503;
+      res.setHeader('Content-Type', 'application/json');
+      res.setHeader('Retry-After', '5');
+      res.end(JSON.stringify({ ret: 503, msg: 'Auth backend unavailable', error: 'auth_unavailable' }));
+      return;
+    }
     res.statusCode = 401;
     res.setHeader('Content-Type', 'application/json');
     // error=unauthorized 时前端清令牌回登录页；session_replaced 由单点登录踢人时区分为同一提示
@@ -485,14 +499,18 @@ wss.on('connection', async (ws, req) => {
   // 浏览器 WebSocket 带不了自定义请求头，令牌只能走 ?token=（HTTP 那头只认 Bearer）
   const wsToken = extractBearerToken(req.headers) || requestUrl.searchParams.get('token') || '';
   let wsUser = null;
+  let authUnavailable = false;
   try {
     const { authenticate } = require('./dist/server/service/auth.service');
     wsUser = await authenticate(wsToken);
   } catch (err) {
+    authUnavailable = true;
     console.error('[WS] 令牌校验失败: ' + (err && err.message ? err.message : err));
   }
   if (!wsUser) {
-    ws.close(1008, 'Unauthorized');
+    // 1008 = 策略拒绝（令牌无效 / 没带令牌）；1011 = 服务端内部错误（鉴权后端不可用）。
+    // 两者都 fail-closed，区别在于后者不该被当成「令牌失效」去清登录态。
+    ws.close(authUnavailable ? 1011 : 1008, authUnavailable ? 'Auth backend unavailable' : 'Unauthorized');
     return;
   }
   // 终端权限在门禁处就拦掉，不要等进入 switch 才判

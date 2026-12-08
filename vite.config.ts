@@ -273,12 +273,16 @@ const config = defineConfig({
                     const token = extractBearerToken(req.headers)
                         || (pathname.startsWith('/ws/') ? requestUrl.searchParams.get('token') || '' : '');
                     let user: AuthContext | null = null;
+                    // 与 server.js 同一套口径：鉴权后端不可用回 503（前端只在 401 时清令牌），
+                    // 令牌无效才回 401
+                    let authUnavailable = false;
                     if (token) {
                         try {
                             // allowWatch：只读监控令牌只在 /api/watch/* 上被认，与 server.js 同一套语义
                             user = await authenticate(token, { allowWatch: pathname.startsWith('/api/watch/') }) as unknown as AuthContext;
                         } catch (err: any) {
-                            // Redis 故障等：不把异常当「已登录」，但要落日志而不是静默 401
+                            // 查不到账号状态就放行，等于把鉴权变成「数据库挂了就不校验」
+                            authUnavailable = true;
                             console.error('[dev][Auth] 令牌校验失败: ' + (err && err.message ? err.message : err));
                         }
                     }
@@ -288,6 +292,13 @@ const config = defineConfig({
                     // 只有接口需要登录：静态资源与 SPA 必须放行，否则登录页本身打不开
                     const needsAuth = pathname.startsWith('/api/') || pathname.startsWith('/ws/');
                     if (needsAuth && !PUBLIC_PATHS.has(pathname) && !user) {
+                        if (authUnavailable) {
+                            res.statusCode = 503;
+                            res.setHeader('Content-Type', 'application/json');
+                            res.setHeader('Retry-After', '5');
+                            res.end(JSON.stringify({ ret: 503, msg: 'Auth backend unavailable', error: 'auth_unavailable' }));
+                            return;
+                        }
                         res.statusCode = 401;
                         res.setHeader('Content-Type', 'application/json');
                         res.end(JSON.stringify({ ret: 401, msg: 'Unauthorized', error: 'unauthorized' }));
@@ -358,10 +369,20 @@ const config = defineConfig({
                             // 浏览器 WebSocket 带不了自定义请求头，令牌走 ?token=
                             const upgradeToken = extractBearerToken(req.headers) || requestUrl.searchParams.get('token');
                             let wsUser: AuthContext | null = null;
+                            let authUnavailable = false;
                             try { wsUser = await authenticate(upgradeToken) as unknown as AuthContext; }
-                            catch (err: any) { console.error('[dev][WS] 令牌校验失败: ' + (err && err.message ? err.message : err)); }
+                            catch (err: any) {
+                                authUnavailable = true;
+                                console.error('[dev][WS] 令牌校验失败: ' + (err && err.message ? err.message : err));
+                            }
                             if (!wsUser) {
-                                socket.write('HTTP/1.1 401 Unauthorized\r\n\r\n');
+                                // 鉴权后端不可用回 503、令牌无效回 401（与 server.js 同一套口径；
+                                // 这里是在 upgrade 阶段直接写 HTTP 响应，拿不到 close code）
+                                if (authUnavailable) {
+                                    socket.write('HTTP/1.1 503 Service Unavailable\r\nRetry-After: 5\r\n\r\n');
+                                } else {
+                                    socket.write('HTTP/1.1 401 Unauthorized\r\n\r\n');
+                                }
                                 socket.destroy();
                                 return;
                             }

@@ -143,11 +143,21 @@ function ensureServicesReady() {
 const AUTH_CACHE_MS = 15000;
 const authCache = new Map();
 
-async function resolveUser(token, senderId, options = {}) {
+/**
+ * 与 resolveUser 同一套逻辑，但把「鉴权后端不可用」和「令牌无效」分开返回。
+ *
+ * authenticate 现在每次回查 users 行，数据库抖一下就会抛错；把它当成「令牌无效」
+ * 回 401，前端会清掉本地令牌并回登录页（src/service/base.ts 只看 status === 401），
+ * 而 Redis 里的令牌其实还剩一个多小时 —— 一次抖动等于全员重输口令。
+ * unavailable 仍然是 fail-closed（不放行），只是不牵连前端删令牌。
+ */
+async function resolveAuth(token, senderId, options = {}) {
   const raw = String(token || '');
-  if (!raw) return null;
+  if (!raw) return { user: null, unavailable: false };
   const cached = senderId != null ? authCache.get(senderId) : null;
-  if (cached && cached.token === raw && Date.now() - cached.at < AUTH_CACHE_MS) return cached.user;
+  if (cached && cached.token === raw && Date.now() - cached.at < AUTH_CACHE_MS) {
+    return { user: cached.user, unavailable: false };
+  }
   try {
     const { authenticate } = require(serverDist('service', 'auth.service.js'));
     // allowWatch：只读监控令牌只在 /api/watch/* 上被认，与 server.js / vite 中间件同一套语义
@@ -156,17 +166,27 @@ async function resolveUser(token, senderId, options = {}) {
       if (user) authCache.set(senderId, { token: raw, user, at: Date.now() });
       else authCache.delete(senderId);
     }
-    return user;
+    return { user, unavailable: false };
   } catch (e) {
+    // 既不写缓存也不 delete：这次查不到账号状态不代表令牌失效，下一条消息该重试。
     console.error('[IPC] 令牌校验失败: ' + (e && e.message ? e.message : e));
-    return null;
+    return { user: null, unavailable: true };
   }
+}
+
+/** 不关心「不可用 vs 无效」区别的调用点（剪贴板、账号路由）继续用它 */
+async function resolveUser(token, senderId, options = {}) {
+  return (await resolveAuth(token, senderId, options)).user;
 }
 
 /** 与 server.js 的 assertSessionAccess 同一套语义 */
 async function assertSessionAccess(token, sessionId, permissionKeys) {
-  const user = await resolveUser(token);
-  if (!user) return { ok: false, status: 401, error: 'Unauthorized' };
+  const { user, unavailable } = await resolveAuth(token);
+  if (!user) {
+    return unavailable
+      ? { ok: false, status: 503, error: 'Auth backend unavailable' }
+      : { ok: false, status: 401, error: 'Unauthorized' };
+  }
   const permissions = user.permissions || {};
   if (!permissionKeys.some((k) => permissions[k])) {
     return { ok: false, status: 403, error: 'Forbidden: missing permission' };
@@ -250,8 +270,14 @@ function setupApiIPC() {
       }
       // 业务接口必须登录：三个参数里第三个就是登录人，所有仓储都按它隔离
       // 只读监控令牌只在 /api/watch/* 上被认
-      const user = await resolveUser(token, null, { allowWatch: pathname.startsWith('/api/watch/') });
-      if (!user) return { status: 401, data: { ret: 401, msg: 'Unauthorized' } };
+      const { user, unavailable } = await resolveAuth(token, null, { allowWatch: pathname.startsWith('/api/watch/') });
+      if (!user) {
+        // 503 = 鉴权后端不可用（与 server.js / vite 同一套口径）：前端不会因此清令牌
+        if (unavailable) {
+          return { status: 503, data: { ret: 503, msg: 'Auth backend unavailable', error: 'auth_unavailable' } };
+        }
+        return { status: 401, data: { ret: 401, msg: 'Unauthorized' } };
+      }
       const data = await services.serverModule.handleRoutes(pathname, body, user);
       return { status: 200, data };
     } catch (err) {
@@ -427,9 +453,9 @@ function setupTerminalIPC() {
 
     try {
       // 渲染进程在每条消息里都附了 token：Electron 生产模式没有网关，IPC 就是门禁
-      const user = await resolveUser(msg.token, event.sender.id);
+      const { user, unavailable } = await resolveAuth(msg.token, event.sender.id);
       if (!user) {
-        send({ type: 'error', sessionId: sid, data: 'Unauthorized' });
+        send({ type: 'error', sessionId: sid, data: unavailable ? 'Auth backend unavailable' : 'Unauthorized' });
         return;
       }
       if (type !== 'ai-agent-run' && type !== 'ai-agent-stop' && type !== 'ai-agent-confirm' && !user.permissions?.terminal) {

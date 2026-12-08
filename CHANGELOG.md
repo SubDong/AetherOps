@@ -298,6 +298,27 @@ predates one — that you run.
   business endpoints still answer 403. **Boundary:** every request costs one extra primary-key query, and a
   database error is treated as "not authenticated" — passing the request when the account state cannot be
   read would turn the hardening into "no check at all when the database is down".
+- **An unreachable auth backend now answers "unavailable" instead of "your token is invalid".** The
+  re-check above made every request depend on one `users` query, and a thrown error was reported as
+  `401` — which the front end reads as "log in again" (`src/utils/request.ts` and `src/service/base.ts`
+  clear the local token on `401` and nothing else), so a single database hiccup logged out every user
+  while their tokens still had more than an hour left. All three hosts now separate the two outcomes:
+  `authenticate` returning `null` is still an invalid token — `401` with `error: 'unauthorized'`, and a
+  WebSocket close of `1008` — while a thrown error answers `503` with `Retry-After: 5` and `error:
+  'auth_unavailable'`, and closes a WebSocket with `1011`. Electron's `resolveAuth()` returns
+  `{ user, unavailable }` so `api:request`, `assertSessionAccess` and `terminal:message` can tell them
+  apart, and on failure it neither caches nor evicts: an unreadable account row does not mean the token
+  died, so the next message retries instead of inheriting a wrong verdict. **Boundary:** both codes are
+  still fail-closed and nothing is let through — `503` only stops the front end from deleting a token
+  that is perfectly good, and the same token works again as soon as the database recovers; the Vite dev
+  middleware has no close code available at the upgrade stage, so it writes `HTTP/1.1 503 Service
+  Unavailable`; the terminal socket still ignores the close code, so a `1011` costs the same five
+  reconnect attempts as a `1008` and the terminal gives up anyway — the server side now says the right
+  thing, but making the terminal act on it is a separate change. Asserted by an end-to-end probe against
+  an isolated instance on the same database and build (33 assertions): with `findUserById` patched to
+  throw, a valid token gets `503` / `1011` while a missing or bogus one still gets `401` / `1008`, the
+  token stays in Redis with a positive TTL and its index intact, login keeps working because it reads by
+  username, and the original token succeeds again once the query recovers.
 
 ## [0.1.5] — 2026-11-26
 

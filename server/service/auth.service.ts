@@ -196,8 +196,13 @@ export interface AuthenticateOptions {
  * kickUser 仍是第一道防线（它清令牌存储），这里是兜底 —— 两者不在同一个事务里，
  * Redis 抖动时 kick 失败不该让一个已删 / 已禁用的账号继续按旧权限读写。
  *
- * 代价与取舍：每个请求多一次主键查询；查库抛错按「不通过」处理（不吞异常，
- * 交给宿主记日志后回 401）—— 查不到账号状态就放行，等于把这次加固变成「数据库挂了就不校验」。
+ * 代价与取舍：每个请求多一次主键查询；查库抛错按「不通过」处理（不吞异常，交给宿主记日志）
+ * —— 查不到账号状态就放行，等于把这次加固变成「数据库挂了就不校验」。
+ *
+ * 宿主把「抛错」与「返回 null」分开回码：后者是令牌无效（HTTP 401 / WS 1008），
+ * 前者是鉴权后端不可用（HTTP 503 / WS 1011）。两者都 fail-closed，但 401 会让前端
+ * 清掉本地令牌并回登录页（src/utils/request.ts、src/service/base.ts 只认 401），
+ * 把一次数据库抖动报成 401 等于让全员重新输一遍口令 —— 而令牌其实还剩一个多小时。
  */
 export async function authenticate(token: string, options: AuthenticateOptions = {}): Promise<TokenPayload | null> {
   if (!token) return null;
@@ -240,7 +245,7 @@ export async function authenticate(token: string, options: AuthenticateOptions =
   payload.status = user.status;
   payload.permissions = user.permissions;
 
-  // TTL 低于阈值则续到满；不吞异常，失败就让上层 500——
+  // TTL 低于阈值则续到满；不吞异常，续期失败与查库失败同一条路（鉴权后端不可用）——
   // 续期都失败的存储不该被当成「鉴权通过」继续放行。
   // 续期排在回查之后：已经失效的账号不该靠一次请求把令牌再续两小时。
   await store.renew(tokenHash, payload.userId, tokenRenewThresholdSeconds(), tokenTtlSeconds());
